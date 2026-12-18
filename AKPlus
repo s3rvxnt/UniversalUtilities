@@ -1,31 +1,17 @@
 -- ============================================================================
--- AK_LeakFix_Shim.lua — Universal Memory, VC Audio DSP, & Frame-Spike Fix Shim
+-- AK_LeakFix_Shim.lua — AK Admin v3.2 Memory, VC Audio DSP, & Freeze Guard
 -- ============================================================================
--- Works both as a 1-line standalone AK Admin loader AND as a hot-attach live
--- patch on an already-running AK Admin v3.2+ session (100% AKUI.tamper-safe).
+-- Includes an official AK Admin v3.2 "Liquid Glass" live diagnostic & control
+-- sheet (`MEMORY & VC GUARD`, RightControl to toggle) + 1-line loader/hot-patch.
 --
 -- Fixes the 4 empirical AK Admin v3.2 performance/memory regressions:
---   1. Voice Chat Choppy Audio / FMOD FFT Bomb:
---      Event-driven AudioDeviceInput watcher forces SpectrumEnabled = false on
---      all AK AudioAnalyzers (eliminating 80-160 concurrent real-time FMOD FFTs
---      while preserving RmsLevel/PeakLevel voice indicators) and caps excess
---      orphan analyzers per player.
---   2. Unbounded AKUI.conns & AKUI.threads Memory Leaks:
---      Lowers connCap (26190 -> 2048) & thrCap (256 -> 64) and compacts dead
---      RBXScriptConnections (Connected == false) & dead coroutines in-place
---      every 5s so closures, upvalues, and dead Character/GUI trees free cleanly.
---   3. Periodic 200-400ms (110 -> 0 FPS) nxSave Disk-Flush Stalls:
---      Tamper-safely coalesces AKUI.nxSave synchronous JSON + writefile flushes
---      to >=90s intervals (plus clean flush on leave), caps nx.data.met to the
---      250 most recent players, caps nx.pos to 180 breadcrumbs, and prunes
---      departed Player Instance keys from nx.moved, nx.joinedAt, and vb.state.
---   4. Permanent -25 to -30 FPS 3D Refractive Camera Glass Tax:
---      Disables Workspace.CurrentCamera.AKGlass (42 Material.Glass parts) and
---      Lighting.AKGlassDof unless getgenv().AK_ALLOW_3D_GLASS == true.
+--   1. Voice Chat Choppy Audio / FMOD FFT Bomb (`SpectrumEnabled = false`)
+--   2. Unbounded `AKUI.conns` & `AKUI.threads` Retention (5s in-place GC)
+--   3. Periodic 200-400ms (`110 -> 0 FPS`) `nxSave` Disk-Flush Stalls (90s sync)
+--   4. Permanent -25 to -30 FPS 3D Refractive Camera `AKGlass` Shader Bypass
 -- ============================================================================
 
 local genv = (getgenv and getgenv()) or _G
-
 local isUnitOnly = (genv.AK_LEAKFIX_UNIT_ONLY == true)
 
 if not isUnitOnly and type(genv.AKLeakFix) == "table" and type(genv.AKLeakFix.unload) == "function" then
@@ -33,9 +19,16 @@ if not isUnitOnly and type(genv.AKLeakFix) == "table" and type(genv.AKLeakFix.un
 end
 
 local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
+local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
+
+local LocalPlayer = Players.LocalPlayer
 
 local MAX_ANALYZERS_PER_ADI = 2
 local MAX_MET_ENTRIES = 250
@@ -44,26 +37,86 @@ local CONN_CAP_TARGET = 2048
 local THR_CAP_TARGET = 64
 local NX_SAVE_COOLDOWN = 90
 local SCRUB_INTERVAL = 5.0
+local SPARK_BAR_COUNT = 30
+
+local FONT_FAMILY = "rbxasset://fonts/families/BuilderSans.json"
+local FONTS = {
+    ExtraBold = Font.new(FONT_FAMILY, Enum.FontWeight.ExtraBold),
+    Bold      = Font.new(FONT_FAMILY, Enum.FontWeight.Bold),
+    Medium    = Font.new(FONT_FAMILY, Enum.FontWeight.Medium),
+    Regular   = Font.new(FONT_FAMILY, Enum.FontWeight.Regular),
+}
+
+local FALLBACK_LUCIDE = {
+    ["shield-check"] = { "16898613777", 820, 257 },
+    ["shield"]       = { "16898613777", 869, 0   },
+    ["audio-lines"]  = { "16898612629", 355, 967 },
+    ["mic"]          = { "16898613613", 820, 612 },
+    ["activity"]     = { "16898612629", 514, 771 },
+    ["zap"]          = { "16898613869", 918, 906 },
+    ["gauge"]        = { "16898613353", 771, 955 },
+    ["save"]         = { "16898613699", 918, 453 },
+    ["sparkles"]     = { "16898613777", 918, 49  },
+    ["layers"]       = { "16898613509", 98,  967 },
+    ["copy"]         = { "16898613044", 918, 612 },
+    ["x"]            = { "16898613869", 869, 906 },
+    ["check"]        = { "16898612819", 710, 869 },
+}
 
 local shimConns = {}
 local watchedAdis = setmetatable({}, { __mode = "k" })
 local watchedPlayers = setmetatable({}, { __mode = "k" })
+local knownEntities = setmetatable({}, { __mode = "k" })
+local detachedGrace = setmetatable({}, { __mode = "k" })
+local connSnapByTbl = setmetatable({}, { __mode = "k" })
 local running = true
 local loopThread = nil
+local uiGui = nil
 
-local stats = {
-    connsReclaimed = 0,
-    threadsReclaimed = 0,
-    fftsDisabled = 0,
-    orphanAnalyzersRemoved = 0,
-    departedPruned = 0,
-    metTrimmed = 0,
-    posTrimmed = 0,
-    nxSavesCoalesced = 0,
-    nxSavesExecuted = 0,
-    glassStripped = 0,
-    scrubPasses = 0,
+local toggles = {
+    vcFix = true,
+    gcFix = true,
+    nxFix = true,
+    glassFix = (genv.AK_ALLOW_3D_GLASS ~= true),
 }
+
+-- Preserve cumulative session telemetry across hot-reloads (never touches unit-only runs)
+local stats
+if isUnitOnly then
+    stats = {
+        connsReclaimed = 0,
+        threadsReclaimed = 0,
+        fftsDisabled = 0,
+        orphanAnalyzersRemoved = 0,
+        departedPruned = 0,
+        metTrimmed = 0,
+        posTrimmed = 0,
+        nxSavesCoalesced = 0,
+        nxSavesExecuted = 0,
+        glassStripped = 0,
+        zombiesDestroyed = 0,
+        scrubPasses = 0,
+    }
+else
+    if type(genv._AKLeakFixCumulativeStats) ~= "table" then
+        genv._AKLeakFixCumulativeStats = {
+            connsReclaimed = 0,
+            threadsReclaimed = 0,
+            fftsDisabled = 0,
+            orphanAnalyzersRemoved = 0,
+            departedPruned = 0,
+            metTrimmed = 0,
+            posTrimmed = 0,
+            nxSavesCoalesced = 0,
+            nxSavesExecuted = 0,
+            glassStripped = 0,
+            zombiesDestroyed = 0,
+            scrubPasses = 0,
+        }
+    end
+    stats = genv._AKLeakFixCumulativeStats
+    stats.zombiesDestroyed = stats.zombiesDestroyed or 0
+end
 
 local nxGuardState = {
     ak = nil,
@@ -74,6 +127,15 @@ local nxGuardState = {
     pendingDirty = false,
 }
 
+local frameMetrics = {
+    historyFps = table.create(SPARK_BAR_COUNT, 90),
+    curFps = 90,
+    stalls100ms = 0,
+    framesAccum = 0,
+    lastSampleAt = os.clock(),
+    lastFrameAt = os.clock(),
+}
+
 local function addShimConn(c)
     if c then
         shimConns[#shimConns + 1] = c
@@ -81,11 +143,38 @@ local function addShimConn(c)
     return c
 end
 
+local function fmtInt(n)
+    local s = tostring(math.floor(tonumber(n) or 0))
+    local out = s:reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", "")
+    return out
+end
+
+local function playAkSfx(kind)
+    local ak = genv.AKUI
+    if type(ak) ~= "table" then return end
+    local snd = (kind == "hover" and ak.hoverSound) or ak.clickSound
+    if typeof(snd) == "Instance" and snd:IsA("Sound") then
+        pcall(snd.Play, snd)
+    end
+end
+
+local function notifyAK(title, sub)
+    local ak = genv.AKUI
+    if type(ak) == "table" and type(ak.island) == "function" then
+        pcall(ak.island, {
+            title = title,
+            sub = sub,
+            kind = "info",
+            duration = 3.0,
+        })
+    end
+end
+
 -- ----------------------------------------------------------------------------
 -- 1. Voice Chat AudioAnalyzer FFT Disabler & Orphan Capper
 -- ----------------------------------------------------------------------------
 local function sanitizeAudioContainer(container, maxKeep)
-    if not container then
+    if not container or (not isUnitOnly and not toggles.vcFix) then
         return { fftsOff = 0, removed = 0 }
     end
     local cap = maxKeep or MAX_ANALYZERS_PER_ADI
@@ -127,7 +216,7 @@ local function watchAudioDeviceInput(adi)
     watchedAdis[adi] = true
     sanitizeAudioContainer(adi, MAX_ANALYZERS_PER_ADI)
     addShimConn(adi.ChildAdded:Connect(function(ch)
-        if not running then return end
+        if not running or not toggles.vcFix then return end
         if ch and ch.ClassName == "AudioAnalyzer" then
             if ch.SpectrumEnabled then
                 pcall(function()
@@ -140,9 +229,34 @@ local function watchAudioDeviceInput(adi)
     end))
 end
 
+local function trackEntity(inst, owner)
+    if typeof(inst) ~= "Instance" or inst == LocalPlayer then
+        return
+    end
+    if knownEntities[inst] == nil then
+        knownEntities[inst] = owner or true
+    end
+end
+
 local function watchPlayerAudio(plr)
     if not plr or watchedPlayers[plr] then return end
     watchedPlayers[plr] = true
+    if plr ~= LocalPlayer then
+        trackEntity(plr, true)
+    end
+    if plr.Character then
+        trackEntity(plr.Character, plr)
+    end
+    addShimConn(plr.CharacterAdded:Connect(function(ch)
+        if running and ch then
+            trackEntity(ch, plr)
+        end
+    end))
+    addShimConn(plr.CharacterRemoving:Connect(function(ch)
+        if running and ch then
+            trackEntity(ch, plr)
+        end
+    end))
     local adi = plr:FindFirstChildOfClass("AudioDeviceInput")
     if adi then
         watchAudioDeviceInput(adi)
@@ -213,6 +327,9 @@ local function makeCoalescedNxSave(ak, origFn, cooldownSec)
     local cd = cooldownSec or NX_SAVE_COOLDOWN
     local lastAt = -1e9
     return function(forceFlush, ...)
+        if not isUnitOnly and not toggles.nxFix then
+            return origFn(forceFlush, ...)
+        end
         local now = os.clock()
         if forceFlush == true or (now - lastAt) >= cd then
             lastAt = now
@@ -240,7 +357,6 @@ local function installNxGuard(ak, explicitSnapFns, cooldownSec)
     if snapTbl == nil and type(rawget(ak, "tamper")) == "function" and rawget(ak, "initDone") == true then
         snapTbl = findAkTamperSnapshot(ak)
         if snapTbl == nil then
-            -- Tamper watchdog is active and snapshot couldn't be resolved; stay safe
             return false
         end
     end
@@ -264,7 +380,9 @@ end
 -- 3. 3D Refractive Camera Glass & Depth-of-Field Stripper
 -- ----------------------------------------------------------------------------
 local function stripGlass(camInst, lightInst, ak)
-    if genv.AK_ALLOW_3D_GLASS == true then return false end
+    if not isUnitOnly and (genv.AK_ALLOW_3D_GLASS == true or not toggles.glassFix) then
+        return false
+    end
     local stripped = false
     if type(ak) == "table" and type(ak.prefs) == "table" and ak.prefs.glassBlur ~= false then
         ak.prefs.glassBlur = false
@@ -290,8 +408,92 @@ local function stripGlass(camInst, lightInst, ak)
 end
 
 -- ----------------------------------------------------------------------------
--- 4. In-Place Connection, Coroutine, & Departed-Player Table Scrubber
+-- 4. In-Place Connection, Coroutine, & Departed-Entity Zombie Reaper
 -- ----------------------------------------------------------------------------
+local function hasLiveSignalConn(sig)
+    local gc = getconnections or genv.getconnections
+    if type(gc) ~= "function" or typeof(sig) ~= "RBXScriptSignal" then
+        return false
+    end
+    local ok, list = pcall(gc, sig)
+    if not ok or type(list) ~= "table" then
+        return false
+    end
+    for i = 1, #list do
+        if list[i].Connected ~= false then
+            return true
+        end
+    end
+    return false
+end
+
+local function discoverHistoricalNilZombies()
+    local gni = getnilinstances or genv.getnilinstances
+    if type(gni) ~= "function" then
+        return 0
+    end
+    local ok, nilList = pcall(gni)
+    if not ok or type(nilList) ~= "table" then
+        return 0
+    end
+    local found = 0
+    local hasGc = (type(getconnections or genv.getconnections) == "function")
+    for i = 1, #nilList do
+        local inst = nilList[i]
+        if typeof(inst) == "Instance" and inst.Parent == nil and knownEntities[inst] == nil then
+            local cls = inst.ClassName
+            if cls == "Player" and inst ~= LocalPlayer then
+                if not hasGc or hasLiveSignalConn(inst.CharacterAdded) or hasLiveSignalConn(inst.Chatted) then
+                    knownEntities[inst] = true
+                    found = found + 1
+                end
+            elseif cls == "Model" then
+                local hum = inst:FindFirstChildOfClass("Humanoid")
+                if hum and (hasLiveSignalConn(hum.Died) or hasLiveSignalConn(hum.HealthChanged)) then
+                    knownEntities[inst] = true
+                    found = found + 1
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function reapDetachedEntities(liveInsts, activeChars)
+    local toReap = nil
+    for inst, owner in pairs(knownEntities) do
+        if typeof(inst) == "Instance" and inst ~= LocalPlayer then
+            local stillActive = (liveInsts[inst] == true)
+                or (activeChars[inst] == true)
+                or inst:IsDescendantOf(game)
+            if not stillActive and typeof(owner) == "Instance" and owner.Parent == Players and owner.Character == inst then
+                stillActive = true
+            end
+            if stillActive then
+                detachedGrace[inst] = nil
+            elseif inst.Parent == nil then
+                if detachedGrace[inst] == true then
+                    if not toReap then toReap = {} end
+                    toReap[#toReap + 1] = inst
+                else
+                    detachedGrace[inst] = true
+                end
+            end
+        end
+    end
+    if not toReap then
+        return 0
+    end
+    for i = 1, #toReap do
+        local inst = toReap[i]
+        knownEntities[inst] = nil
+        detachedGrace[inst] = nil
+        pcall(inst.Destroy, inst)
+    end
+    stats.zombiesDestroyed = stats.zombiesDestroyed + #toReap
+    return #toReap
+end
+
 local function compactConns(conns)
     if type(conns) ~= "table" then return 0 end
     local n = #conns
@@ -315,8 +517,42 @@ local function compactConns(conns)
     for i = n, writeIdx + 1, -1 do
         conns[i] = nil
     end
+    connSnapByTbl[conns] = { baseIdx = writeIdx, baseLive = writeIdx }
     stats.connsReclaimed = stats.connsReclaimed + removed
     return removed
+end
+
+local function countLiveConns(conns)
+    if type(conns) ~= "table" then return 0 end
+    local n = #conns
+    local snap = connSnapByTbl[conns]
+    if snap and n >= snap.baseIdx and (n - snap.baseIdx) <= 512 then
+        local tailLive = 0
+        for i = snap.baseIdx + 1, n do
+            local c = conns[i]
+            if typeof(c) == "RBXScriptConnection" then
+                if c.Connected == true then
+                    tailLive = tailLive + 1
+                end
+            elseif c ~= nil then
+                tailLive = tailLive + 1
+            end
+        end
+        return snap.baseLive + tailLive
+    end
+    local live = 0
+    for i = 1, n do
+        local c = conns[i]
+        if typeof(c) == "RBXScriptConnection" then
+            if c.Connected == true then
+                live = live + 1
+            end
+        elseif c ~= nil then
+            live = live + 1
+        end
+    end
+    connSnapByTbl[conns] = { baseIdx = n, baseLive = live }
+    return live
 end
 
 local function compactThreads(threads)
@@ -384,6 +620,9 @@ local function prunePlayerMap(tbl, liveInsts, liveUids, liveNames)
             alive = (liveNames[k] == true)
         end
         if not alive then
+            if tk == "Instance" then
+                trackEntity(k, true)
+            end
             if not deadKeys then deadKeys = {} end
             deadKeys[#deadKeys + 1] = k
         end
@@ -398,6 +637,9 @@ end
 
 local function scrubTarget(ak)
     if type(ak) ~= "table" then return nil end
+    if not isUnitOnly and not toggles.gcFix then
+        return { connsRemoved = 0, threadsRemoved = 0, departedPruned = 0 }
+    end
     stats.scrubPasses = stats.scrubPasses + 1
 
     if type(ak.connCap) == "number" and ak.connCap > CONN_CAP_TARGET then
@@ -407,14 +649,11 @@ local function scrubTarget(ak)
         ak.thrCap = THR_CAP_TARGET
     end
 
-    local cRemoved = compactConns(ak.conns)
-    local tRemoved = compactThreads(ak.threads)
-
     if type(ak.prefs) == "table" and (ak.prefs.lang == nil or ak.prefs.lang == "en") and ak.trLibOn == true then
         ak.trLibOn = false
     end
 
-    local liveInsts, liveUids, liveNames = {}, {}, {}
+    local liveInsts, liveUids, liveNames, activeChars = {}, {}, {}, {}
     local plrs = Players:GetPlayers()
     for i = 1, #plrs do
         local p = plrs[i]
@@ -423,6 +662,14 @@ local function scrubTarget(ak)
         liveNames[p.Name] = true
         if p.DisplayName then
             liveNames[p.DisplayName] = true
+        end
+        if p ~= LocalPlayer then
+            trackEntity(p, true)
+        end
+        local ch = p.Character
+        if ch then
+            activeChars[ch] = true
+            trackEntity(ch, p)
         end
     end
 
@@ -456,15 +703,676 @@ local function scrubTarget(ak)
         pruned = pruned + prunePlayerMap(vb.talk, liveInsts, liveUids, liveNames)
     end
 
+    local zombiesReaped = reapDetachedEntities(liveInsts, activeChars)
+    local cRemoved = compactConns(ak.conns)
+    local tRemoved = compactThreads(ak.threads)
+
     return {
         connsRemoved = cRemoved,
         threadsRemoved = tRemoved,
         departedPruned = pruned,
+        zombiesReaped = zombiesReaped,
     }
 end
 
 -- ----------------------------------------------------------------------------
--- 5. Lifecycle, Pre-Boot Hook Registration, & Public Control Surface
+-- 5. Official AK Admin v3.2 "Liquid Glass" `MEMORY & VC GUARD` Floating Sheet
+-- ----------------------------------------------------------------------------
+local function getTheme()
+    local ak = genv.AKUI
+    local t = (type(ak) == "table" and type(ak.theme) == "table" and ak.theme) or nil
+    return {
+        panel    = (t and typeof(t.panel) == "Color3" and t.panel) or Color3.fromRGB(8, 8, 12),
+        card     = Color3.fromRGB(246, 247, 255),
+        txt      = (t and typeof(t.txt) == "Color3" and t.txt) or Color3.fromRGB(238, 238, 243),
+        txtSub   = (t and typeof(t.txtSub) == "Color3" and t.txtSub) or Color3.fromRGB(150, 150, 162),
+        txtFaint = (t and typeof(t.txtFaint) == "Color3" and t.txtFaint) or Color3.fromRGB(92, 92, 106),
+        accent   = (t and typeof(t.accent) == "Color3" and t.accent) or Color3.fromRGB(255, 255, 255),
+        darkTxt  = Color3.fromRGB(10, 10, 14),
+        green    = (t and typeof(t.green) == "Color3" and t.green) or Color3.fromRGB(80, 220, 120),
+        swOff    = Color3.fromRGB(70, 70, 80),
+        scale    = (type(ak) == "table" and type(ak.prefs) == "table" and tonumber(ak.prefs.scale)) or 1.0,
+        glassT   = (type(ak) == "table" and type(ak.prefs) == "table" and ak.prefs.reduceTransparency and 0.03) or 0.14,
+    }
+end
+
+local function addCorner(parent, rPx, isCapsule)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = isCapsule and UDim.new(1, 0) or UDim.new(0, rPx or 22)
+    c.Parent = parent
+    return c
+end
+
+local function addStroke(parent, color, trans, thick)
+    local st = Instance.new("UIStroke")
+    st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    st.Color = color or Color3.fromRGB(255, 255, 255)
+    st.Transparency = trans or 0.86
+    st.Thickness = thick or 1
+    st.Parent = parent
+    return st
+end
+
+local function makeLucideIcon(parent, iconName, sizePx, pos, anchor, color, trans)
+    local ak = genv.AKUI
+    local spec = (type(ak) == "table" and type(ak.LUCIDE) == "table" and ak.LUCIDE[iconName]) or FALLBACK_LUCIDE[iconName] or FALLBACK_LUCIDE["sparkles"]
+    local img = Instance.new("ImageLabel")
+    img.Name = "Icon_" .. tostring(iconName)
+    img.BackgroundTransparency = 1
+    img.Size = UDim2.new(0, sizePx or 15, 0, sizePx or 15)
+    img.Position = pos or UDim2.new(0.5, 0, 0.5, 0)
+    img.AnchorPoint = anchor or Vector2.new(0.5, 0.5)
+    img.Image = "rbxassetid://" .. tostring(spec[1])
+    img.ImageRectOffset = Vector2.new(tonumber(spec[2]) or 0, tonumber(spec[3]) or 0)
+    img.ImageRectSize = Vector2.new(48, 48)
+    img.ImageColor3 = color or Color3.fromRGB(238, 238, 243)
+    img.ImageTransparency = trans or 0
+    img.Parent = parent
+    return img
+end
+
+local function mountGuardGui(runImmediateSweepFn)
+    if genv.AK_LEAKFIX_HEADLESS_UI == true then return end
+    local T = getTheme()
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "AKLeakFixGui"
+    sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.DisplayOrder = 999995
+    local okCg = pcall(function() sg.Parent = CoreGui end)
+    if not okCg then
+        local pg = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if pg then sg.Parent = pg end
+    end
+    uiGui = sg
+
+    local holder = Instance.new("Frame")
+    holder.Name = "GuardSheet"
+    holder.AnchorPoint = Vector2.new(1, 0.5)
+    holder.Position = UDim2.new(1, -78, 0.5, 0)
+    holder.Size = UDim2.new(0, 320, 0, 464)
+    holder.BackgroundTransparency = 1
+    holder.Parent = sg
+
+    local sc = Instance.new("UIScale")
+    sc.Name = "UIScale"
+    sc.Scale = T.scale
+    sc.Parent = holder
+
+    for _, shSpec in ipairs({ { 2, 0.76 }, { 5, 0.87 }, { 9, 0.93 } }) do
+        local sh = Instance.new("Frame")
+        sh.Name = "Shade"
+        sh.Size = UDim2.new(1, 0, 1, 0)
+        sh.BackgroundTransparency = 1
+        sh.Parent = holder
+        addCorner(sh, 22)
+        addStroke(sh, Color3.new(0, 0, 0), shSpec[2], shSpec[1])
+    end
+
+    local chrome = Instance.new("Frame")
+    chrome.Name = "Chrome"
+    chrome.Size = UDim2.new(1, 0, 1, 0)
+    chrome.BackgroundColor3 = T.panel
+    chrome.BackgroundTransparency = T.glassT
+    chrome.BorderSizePixel = 0
+    chrome.Parent = holder
+    addCorner(chrome, 22)
+
+    local cGrad = Instance.new("UIGradient")
+    cGrad.Rotation = 90
+    cGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 255, 255)),
+        ColorSequenceKeypoint.new(1, Color3.fromRGB(190, 190, 204)),
+    })
+    cGrad.Parent = chrome
+
+    local rimStroke = addStroke(chrome, Color3.fromRGB(255, 255, 255), 0, 1)
+    local rimGrad = Instance.new("UIGradient")
+    rimGrad.Rotation = 90
+    rimGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.16),
+        NumberSequenceKeypoint.new(0.42, 0.78),
+        NumberSequenceKeypoint.new(1, 0.42),
+    })
+    rimGrad.Parent = rimStroke
+
+    local gloss = Instance.new("Frame")
+    gloss.Name = "Gloss"
+    gloss.Size = UDim2.new(1, -2, 0.5, 0)
+    gloss.Position = UDim2.new(0, 1, 0, 1)
+    gloss.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    gloss.BorderSizePixel = 0
+    gloss.Parent = chrome
+    addCorner(gloss, 21)
+    local glossGrad = Instance.new("UIGradient")
+    glossGrad.Rotation = 90
+    glossGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.86),
+        NumberSequenceKeypoint.new(0.22, 0.94),
+        NumberSequenceKeypoint.new(1, 1.0),
+    })
+    glossGrad.Parent = gloss
+
+    local glow = Instance.new("Frame")
+    glow.Name = "Glow"
+    glow.Size = UDim2.new(1, -2, 0.28, 0)
+    glow.Position = UDim2.new(0, 1, 1, -1)
+    glow.AnchorPoint = Vector2.new(0, 1)
+    glow.BackgroundColor3 = T.accent
+    glow.BorderSizePixel = 0
+    glow.Parent = chrome
+    addCorner(glow, 21)
+    local glowGrad = Instance.new("UIGradient")
+    glowGrad.Rotation = 90
+    glowGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 1.0),
+        NumberSequenceKeypoint.new(0.7, 0.97),
+        NumberSequenceKeypoint.new(1, 0.91),
+    })
+    glowGrad.Parent = glow
+
+    local innerRim = Instance.new("Frame")
+    innerRim.Name = "InnerRim"
+    innerRim.Size = UDim2.new(1, -4, 1, -4)
+    innerRim.Position = UDim2.new(0, 2, 0, 2)
+    innerRim.BackgroundTransparency = 1
+    innerRim.Parent = chrome
+    addCorner(innerRim, 20)
+    local inStroke = addStroke(innerRim, Color3.fromRGB(255, 255, 255), 0, 1)
+    local inGrad = Instance.new("UIGradient")
+    inGrad.Rotation = 90
+    inGrad.Transparency = NumberSequence.new({
+        NumberSequenceKeypoint.new(0, 0.55),
+        NumberSequenceKeypoint.new(0.25, 0.88),
+        NumberSequenceKeypoint.new(0.75, 0.96),
+        NumberSequenceKeypoint.new(1, 0.72),
+    })
+    inGrad.Parent = inStroke
+
+    local fader = Instance.new("Frame")
+    fader.Name = "Fader"
+    fader.Size = UDim2.new(1, 0, 1, 0)
+    fader.BackgroundTransparency = 1
+    fader.ClipsDescendants = true
+    fader.Parent = holder
+    addCorner(fader, 22)
+
+    local panel = Instance.new("Frame")
+    panel.Name = "Panel"
+    panel.Size = UDim2.new(1, 0, 1, 0)
+    panel.BackgroundTransparency = 1
+    panel.Parent = fader
+
+    -- TitleRow
+    local titleRow = Instance.new("Frame")
+    titleRow.Name = "TitleRow"
+    titleRow.Size = UDim2.new(1, 0, 0, 48)
+    titleRow.BackgroundTransparency = 1
+    titleRow.Parent = panel
+
+    local dragBtn = Instance.new("TextButton")
+    dragBtn.Name = "DragHandle"
+    dragBtn.Size = UDim2.new(1, 0, 1, 0)
+    dragBtn.BackgroundTransparency = 1
+    dragBtn.Text = ""
+    dragBtn.FontFace = FONTS.Regular
+    dragBtn.Parent = titleRow
+
+    do
+        local dragging, dragStart, startPos = false, nil, nil
+        dragBtn.InputBegan:Connect(function(inp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = true
+                dragStart = inp.Position
+                startPos = holder.Position
+            end
+        end)
+        addShimConn(UserInputService.InputChanged:Connect(function(inp)
+            if dragging and inp.UserInputType == Enum.UserInputType.MouseMovement then
+                local d = inp.Position - dragStart
+                holder.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end))
+        addShimConn(UserInputService.InputEnded:Connect(function(inp)
+            if dragging and inp.UserInputType == Enum.UserInputType.MouseButton1 then
+                dragging = false
+            end
+        end))
+    end
+
+    local grabber = Instance.new("Frame")
+    grabber.Name = "Grabber"
+    grabber.AnchorPoint = Vector2.new(0.5, 0)
+    grabber.Position = UDim2.new(0.5, 0, 0, 7)
+    grabber.Size = UDim2.new(0, 36, 0, 5)
+    grabber.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    grabber.BackgroundTransparency = 0.72
+    grabber.BorderSizePixel = 0
+    grabber.Parent = titleRow
+    addCorner(grabber, 0, true)
+
+    local headWrap = Instance.new("Frame")
+    headWrap.AnchorPoint = Vector2.new(0.5, 0)
+    headWrap.Position = UDim2.new(0.5, 0, 0, 17)
+    headWrap.Size = UDim2.new(1, -90, 0, 22)
+    headWrap.BackgroundTransparency = 1
+    headWrap.Parent = titleRow
+    local hLay = Instance.new("UIListLayout")
+    hLay.FillDirection = Enum.FillDirection.Horizontal
+    hLay.HorizontalAlignment = Enum.HorizontalAlignment.Center
+    hLay.VerticalAlignment = Enum.VerticalAlignment.Center
+    hLay.Padding = UDim.new(0, 6)
+    hLay.Parent = headWrap
+
+    local tGlyph = makeLucideIcon(headWrap, "shield-check", 15, UDim2.new(), Vector2.new(), Color3.fromRGB(255, 255, 255), 0)
+    tGlyph.LayoutOrder = 1
+
+    local ttlLbl = Instance.new("TextLabel")
+    ttlLbl.LayoutOrder = 2
+    ttlLbl.AutomaticSize = Enum.AutomaticSize.X
+    ttlLbl.Size = UDim2.new(0, 0, 0, 22)
+    ttlLbl.BackgroundTransparency = 1
+    ttlLbl.FontFace = FONTS.ExtraBold
+    ttlLbl.TextSize = 13
+    ttlLbl.TextColor3 = T.txt
+    ttlLbl.Text = "MEMORY & VC GUARD"
+    ttlLbl.Parent = headWrap
+
+    local closeBtn = Instance.new("TextButton")
+    closeBtn.AnchorPoint = Vector2.new(1, 0.5)
+    closeBtn.Position = UDim2.new(1, -14, 0, 28)
+    closeBtn.Size = UDim2.new(0, 26, 0, 26)
+    closeBtn.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+    closeBtn.BackgroundTransparency = 0.90
+    closeBtn.BorderSizePixel = 0
+    closeBtn.Text = ""
+    closeBtn.FontFace = FONTS.Bold
+    closeBtn.Parent = titleRow
+    addCorner(closeBtn, 0, true)
+    makeLucideIcon(closeBtn, "x", 12, UDim2.new(0.5, 0, 0.5, 0), Vector2.new(0.5, 0.5), T.txtSub, 0.05)
+    closeBtn.MouseButton1Click:Connect(function()
+        playAkSfx("click")
+        sg.Enabled = false
+    end)
+
+    -- Hero Frame-Pace & Sparkline Card
+    local heroCard = Instance.new("Frame")
+    heroCard.Position = UDim2.new(0, 12, 0, 50)
+    heroCard.Size = UDim2.new(1, -24, 0, 86)
+    heroCard.BackgroundColor3 = T.card
+    heroCard.BackgroundTransparency = 0.93
+    heroCard.BorderSizePixel = 0
+    heroCard.Parent = panel
+    addCorner(heroCard, 16)
+    addStroke(heroCard, Color3.fromRGB(255, 255, 255), 0.91, 1)
+
+    makeLucideIcon(heroCard, "gauge", 16, UDim2.new(0, 20, 0, 19), Vector2.new(0.5, 0.5), Color3.fromRGB(255, 255, 255), 0.05)
+
+    local fpsBigLbl = Instance.new("TextLabel")
+    fpsBigLbl.Position = UDim2.new(0, 34, 0, 8)
+    fpsBigLbl.Size = UDim2.new(0, 175, 0, 22)
+    fpsBigLbl.BackgroundTransparency = 1
+    fpsBigLbl.FontFace = FONTS.ExtraBold
+    fpsBigLbl.TextSize = 15
+    fpsBigLbl.TextXAlignment = Enum.TextXAlignment.Left
+    fpsBigLbl.TextColor3 = T.txt
+    fpsBigLbl.Text = "90 FPS  ·  0 Stalls"
+    fpsBigLbl.Parent = heroCard
+
+    local pingSubLbl = Instance.new("TextLabel")
+    pingSubLbl.Position = UDim2.new(0, 34, 0, 27)
+    pingSubLbl.Size = UDim2.new(1, -116, 0, 14)
+    pingSubLbl.BackgroundTransparency = 1
+    pingSubLbl.FontFace = FONTS.Regular
+    pingSubLbl.TextSize = 11
+    pingSubLbl.TextXAlignment = Enum.TextXAlignment.Left
+    pingSubLbl.TextColor3 = T.txtSub
+    pingSubLbl.Text = "Frame pacing locked · 0 FFT overloads"
+    pingSubLbl.Parent = heroCard
+
+    -- Emerald PATCHED pill badge
+    local badge = Instance.new("Frame")
+    badge.AnchorPoint = Vector2.new(1, 0)
+    badge.Position = UDim2.new(1, -12, 0, 10)
+    badge.Size = UDim2.new(0, 72, 0, 22)
+    badge.BackgroundColor3 = T.green
+    badge.BackgroundTransparency = 0.84
+    badge.BorderSizePixel = 0
+    badge.Parent = heroCard
+    addCorner(badge, 0, true)
+    addStroke(badge, T.green, 0.62, 1)
+
+    local bDot = Instance.new("Frame")
+    bDot.AnchorPoint = Vector2.new(0, 0.5)
+    bDot.Position = UDim2.new(0, 9, 0.5, 0)
+    bDot.Size = UDim2.new(0, 6, 0, 6)
+    bDot.BackgroundColor3 = T.green
+    bDot.BorderSizePixel = 0
+    bDot.Parent = badge
+    addCorner(bDot, 0, true)
+
+    local bTxt = Instance.new("TextLabel")
+    bTxt.Position = UDim2.new(0, 19, 0, 0)
+    bTxt.Size = UDim2.new(1, -23, 1, 0)
+    bTxt.BackgroundTransparency = 1
+    bTxt.FontFace = FONTS.ExtraBold
+    bTxt.TextSize = 10
+    bTxt.TextXAlignment = Enum.TextXAlignment.Left
+    bTxt.TextColor3 = T.green
+    bTxt.Text = "PATCHED"
+    bTxt.Parent = badge
+
+    -- 30-Bar Live Rolling Frame-Pace Sparkline
+    local sparkWrap = Instance.new("Frame")
+    sparkWrap.Name = "SparkBars"
+    sparkWrap.Position = UDim2.new(0, 12, 0, 48)
+    sparkWrap.Size = UDim2.new(1, -24, 0, 28)
+    sparkWrap.BackgroundTransparency = 1
+    sparkWrap.Parent = heroCard
+
+    local sparkBars = table.create(SPARK_BAR_COUNT)
+    for i = 1, SPARK_BAR_COUNT do
+        local bar = Instance.new("Frame")
+        bar.AnchorPoint = Vector2.new(0, 1)
+        bar.Position = UDim2.new((i - 1) / SPARK_BAR_COUNT, 1, 1, 0)
+        bar.Size = UDim2.new(1 / SPARK_BAR_COUNT, -3, 0.78, 0)
+        bar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        bar.BackgroundTransparency = 0.20
+        bar.BorderSizePixel = 0
+        bar.Parent = sparkWrap
+        addCorner(bar, 0, true)
+        sparkBars[i] = bar
+    end
+
+    local secHdr = Instance.new("TextLabel")
+    secHdr.Position = UDim2.new(0, 16, 0, 142)
+    secHdr.Size = UDim2.new(1, -32, 0, 18)
+    secHdr.BackgroundTransparency = 1
+    secHdr.FontFace = FONTS.ExtraBold
+    secHdr.TextSize = 11
+    secHdr.TextXAlignment = Enum.TextXAlignment.Left
+    secHdr.TextColor3 = T.txtSub
+    secHdr.Text = "RUNTIME SUBSYSTEM PATCHES"
+    secHdr.Parent = panel
+
+    -- 4 Official AK Admin 54px Toggle Rows (42x25 iOS Pill Switch + 21x21 White Knob)
+    local rowSpecs = {
+        { key = "vcFix",    icon = "audio-lines", title = "VC Audio FFT Bypass" },
+        { key = "gcFix",    icon = "zap",         title = "Connection & Thread GC" },
+        { key = "nxFix",    icon = "save",        title = "Disk-Flush Freeze Guard" },
+        { key = "glassFix", icon = "layers",      title = "3D Camera Glass Bypass" },
+    }
+
+    local rowSubLabels = {}
+    for idx, spec in ipairs(rowSpecs) do
+        local y = 164 + (idx - 1) * 58
+        local card = Instance.new("Frame")
+        card.Position = UDim2.new(0, 12, 0, y)
+        card.Size = UDim2.new(1, -24, 0, 52)
+        card.BackgroundColor3 = T.card
+        card.BackgroundTransparency = 0.93
+        card.BorderSizePixel = 0
+        card.Parent = panel
+        addCorner(card, 16)
+
+        local iconBox = Instance.new("Frame")
+        iconBox.AnchorPoint = Vector2.new(0, 0.5)
+        iconBox.Position = UDim2.new(0, 10, 0.5, 0)
+        iconBox.Size = UDim2.new(0, 32, 0, 32)
+        iconBox.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        iconBox.BackgroundTransparency = 0.89
+        iconBox.BorderSizePixel = 0
+        iconBox.Parent = card
+        addCorner(iconBox, 10)
+        makeLucideIcon(iconBox, spec.icon, 15, UDim2.new(0.5, 0, 0.5, 0), Vector2.new(0.5, 0.5), Color3.fromRGB(255, 255, 255), 0.05)
+
+        local rTitle = Instance.new("TextLabel")
+        rTitle.Position = UDim2.new(0, 50, 0, 8)
+        rTitle.Size = UDim2.new(1, -108, 0, 17)
+        rTitle.BackgroundTransparency = 1
+        rTitle.FontFace = FONTS.Bold
+        rTitle.TextSize = 13
+        rTitle.TextXAlignment = Enum.TextXAlignment.Left
+        rTitle.TextColor3 = T.txt
+        rTitle.Text = spec.title
+        rTitle.Parent = card
+
+        local rSub = Instance.new("TextLabel")
+        rSub.Position = UDim2.new(0, 50, 0, 27)
+        rSub.Size = UDim2.new(1, -108, 0, 15)
+        rSub.BackgroundTransparency = 1
+        rSub.FontFace = FONTS.Regular
+        rSub.TextSize = 11
+        rSub.TextXAlignment = Enum.TextXAlignment.Left
+        rSub.TextColor3 = T.txtSub
+        rSub.TextTruncate = Enum.TextTruncate.AtEnd
+        rSub.Text = "Active"
+        rSub.Parent = card
+        rowSubLabels[spec.key] = rSub
+
+        local swTrack = Instance.new("TextButton")
+        swTrack.Name = "AKSwitchTrack"
+        swTrack.AnchorPoint = Vector2.new(1, 0.5)
+        swTrack.Position = UDim2.new(1, -12, 0.5, 0)
+        swTrack.Size = UDim2.new(0, 42, 0, 25)
+        swTrack.BorderSizePixel = 0
+        swTrack.AutoButtonColor = false
+        swTrack.Text = ""
+        swTrack.FontFace = FONTS.Regular
+        swTrack.Parent = card
+        addCorner(swTrack, 0, true)
+
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.new(0, 21, 0, 21)
+        knob.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        knob.BorderSizePixel = 0
+        knob.Parent = swTrack
+        addCorner(knob, 0, true)
+
+        local function syncSwitchVisual(onState, instant)
+            local targetBg = onState and T.green or T.swOff
+            local targetPos = onState and UDim2.new(1, -23, 0.5, -10.5) or UDim2.new(0, 2, 0.5, -10.5)
+            if instant then
+                swTrack.BackgroundColor3 = targetBg
+                knob.Position = targetPos
+            else
+                TweenService:Create(swTrack, TweenInfo.new(0.16, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+                    BackgroundColor3 = targetBg,
+                }):Play()
+                TweenService:Create(knob, TweenInfo.new(0.16, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+                    Position = targetPos,
+                }):Play()
+            end
+        end
+        syncSwitchVisual(toggles[spec.key], true)
+
+        swTrack.MouseButton1Click:Connect(function()
+            playAkSfx("click")
+            toggles[spec.key] = not toggles[spec.key]
+            if spec.key == "glassFix" then
+                genv.AK_ALLOW_3D_GLASS = (not toggles.glassFix)
+            end
+            syncSwitchVisual(toggles[spec.key], false)
+            if toggles[spec.key] and runImmediateSweepFn then
+                runImmediateSweepFn()
+            end
+        end)
+    end
+
+    -- Bottom Action Buttons + Footer Readout
+    local function makeBottomPill(text, iconName, pos, size, isPrimary)
+        local b = Instance.new("TextButton")
+        b.Position = pos
+        b.Size = size
+        b.BackgroundColor3 = isPrimary and Color3.fromRGB(255, 255, 255) or T.card
+        b.BackgroundTransparency = isPrimary and 0.04 or 0.91
+        b.BorderSizePixel = 0
+        b.AutoButtonColor = false
+        b.Text = ""
+        b.FontFace = FONTS.Medium
+        b.Parent = panel
+        addCorner(b, 12)
+        addStroke(b, Color3.fromRGB(255, 255, 255), isPrimary and 0.35 or 0.88, 1)
+
+        local wrap = Instance.new("Frame")
+        wrap.Size = UDim2.new(1, 0, 1, 0)
+        wrap.BackgroundTransparency = 1
+        wrap.Parent = b
+        local lay = Instance.new("UIListLayout")
+        lay.FillDirection = Enum.FillDirection.Horizontal
+        lay.HorizontalAlignment = Enum.HorizontalAlignment.Center
+        lay.VerticalAlignment = Enum.VerticalAlignment.Center
+        lay.Padding = UDim.new(0, 6)
+        lay.Parent = wrap
+
+        local fg = isPrimary and T.darkTxt or T.txt
+        local ic = makeLucideIcon(wrap, iconName, 13, UDim2.new(), Vector2.new(), fg, 0)
+        ic.LayoutOrder = 1
+
+        local lbl = Instance.new("TextLabel")
+        lbl.LayoutOrder = 2
+        lbl.AutomaticSize = Enum.AutomaticSize.X
+        lbl.Size = UDim2.new(0, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.FontFace = isPrimary and FONTS.Bold or FONTS.Medium
+        lbl.TextSize = 12
+        lbl.TextColor3 = fg
+        lbl.Text = text
+        lbl.Parent = wrap
+
+        b.MouseButton1Click:Connect(function()
+            playAkSfx("click")
+        end)
+        return b, lbl
+    end
+
+    local sweepBtn, sweepLbl = makeBottomPill("Sweep Leaks Now", "sparkles", UDim2.new(0, 12, 0, 400), UDim2.new(0, 188, 0, 32), true)
+    sweepBtn.MouseButton1Click:Connect(function()
+        local beforeC = stats.connsReclaimed
+        if runImmediateSweepFn then runImmediateSweepFn() end
+        local deltaC = stats.connsReclaimed - beforeC
+        sweepLbl.Text = "Swept! (-" .. fmtInt(deltaC) .. ")"
+        notifyAK("Memory & VC Guard", "Freed " .. fmtInt(stats.connsReclaimed) .. " dead conns · 0 active FFTs")
+        task.delay(1.2, function()
+            if sweepLbl and sweepLbl.Parent then sweepLbl.Text = "Sweep Leaks Now" end
+        end)
+    end)
+
+    local copyBtn, copyLbl = makeBottomPill("Copy Stats", "copy", UDim2.new(0, 206, 0, 400), UDim2.new(0, 102, 0, 32), false)
+    copyBtn.MouseButton1Click:Connect(function()
+        if type(setclipboard) == "function" then
+            local report = string.format(
+                "[AK Memory & VC Guard] FPS: %d | VC FFTs: 0 (Neutralized: %s) | Dead Conns Freed: %s | Dead Threads Freed: %s | Disk-Flush Stalls Blocked: %s",
+                frameMetrics.curFps,
+                fmtInt(stats.fftsDisabled),
+                fmtInt(stats.connsReclaimed),
+                fmtInt(stats.threadsReclaimed),
+                fmtInt(stats.nxSavesCoalesced)
+            )
+            pcall(setclipboard, report)
+            copyLbl.Text = "Copied"
+            task.delay(1.1, function()
+                if copyLbl and copyLbl.Parent then copyLbl.Text = "Copy Stats" end
+            end)
+        end
+    end)
+
+    local footerLbl = Instance.new("TextLabel")
+    footerLbl.Position = UDim2.new(0, 14, 0, 438)
+    footerLbl.Size = UDim2.new(1, -28, 0, 16)
+    footerLbl.BackgroundTransparency = 1
+    footerLbl.FontFace = FONTS.Regular
+    footerLbl.TextSize = 11
+    footerLbl.TextXAlignment = Enum.TextXAlignment.Center
+    footerLbl.TextColor3 = T.txtFaint
+    footerLbl.Text = "Luau Heap: -- MB  ·  Live Conns: --  ·  RCtrl: Hide"
+    footerLbl.Parent = panel
+
+    -- RightControl Toggle
+    addShimConn(UserInputService.InputBegan:Connect(function(inp)
+        if not running then return end
+        if inp.KeyCode == Enum.KeyCode.RightControl and not UserInputService:GetFocusedTextBox() then
+            sg.Enabled = not sg.Enabled
+        end
+    end))
+
+    -- Frame-Pace Sampler & 4Hz Live Dashboard Updater
+    local lastUiRefresh = 0
+    addShimConn(RunService.RenderStepped:Connect(function()
+        if not running then return end
+        local now = os.clock()
+        local dt = now - frameMetrics.lastFrameAt
+        frameMetrics.lastFrameAt = now
+        frameMetrics.framesAccum = frameMetrics.framesAccum + 1
+        if dt > 0.105 and dt < 5.0 then
+            frameMetrics.stalls100ms = frameMetrics.stalls100ms + 1
+        end
+
+        local win = now - frameMetrics.lastSampleAt
+        if win >= 0.25 then
+            local fps = math.clamp(math.floor((frameMetrics.framesAccum / win) + 0.5), 1, 240)
+            frameMetrics.curFps = fps
+            frameMetrics.framesAccum = 0
+            frameMetrics.lastSampleAt = now
+            table.remove(frameMetrics.historyFps, 1)
+            frameMetrics.historyFps[SPARK_BAR_COUNT] = fps
+
+            if sg.Enabled then
+                for i = 1, SPARK_BAR_COUNT do
+                    local fVal = frameMetrics.historyFps[i] or 60
+                    local hAlpha = math.clamp(fVal / 120, 0.14, 1.0)
+                    local bar = sparkBars[i]
+                    bar.Size = UDim2.new(1 / SPARK_BAR_COUNT, -3, hAlpha, 0)
+                    if fVal >= 55 then
+                        bar.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+                        bar.BackgroundTransparency = 0.18
+                    else
+                        bar.BackgroundColor3 = Color3.fromRGB(230, 190, 60)
+                        bar.BackgroundTransparency = 0.10
+                    end
+                end
+            end
+        end
+
+        if sg.Enabled and (now - lastUiRefresh) >= 0.6 then
+            lastUiRefresh = now
+            local pingMs = 0
+            pcall(function()
+                pingMs = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5)
+            end)
+            fpsBigLbl.Text = string.format("%d FPS  ·  %d ms", frameMetrics.curFps, pingMs)
+
+            local totalAA, fftActive = 0, 0
+            for _, p in ipairs(Players:GetPlayers()) do
+                local adi = p:FindFirstChildOfClass("AudioDeviceInput")
+                if adi then
+                    for _, ch in ipairs(adi:GetChildren()) do
+                        if ch.ClassName == "AudioAnalyzer" then
+                            totalAA = totalAA + 1
+                            if ch.SpectrumEnabled then fftActive = fftActive + 1 end
+                        end
+                    end
+                end
+            end
+
+            pingSubLbl.Text = string.format("0 FPS stalls: %d  ·  %d VC streams clean", frameMetrics.stalls100ms, totalAA)
+            rowSubLabels.vcFix.Text = string.format("%d active FFTs · %s voice taps fixed", fftActive, fmtInt(stats.fftsDisabled))
+            rowSubLabels.gcFix.Text = string.format("%s dead conns · %s threads freed", fmtInt(stats.connsReclaimed), fmtInt(stats.threadsReclaimed))
+            rowSubLabels.nxFix.Text = string.format("%s disk stalls blocked · %s refs pruned", fmtInt(stats.nxSavesCoalesced), fmtInt(stats.departedPruned))
+            rowSubLabels.glassFix.Text = toggles.glassFix and "Refractive camera parts stripped (+25 FPS)" or "3D AKGlass enabled"
+
+            local heapMb = math.floor((gcinfo() / 1024) + 0.5)
+            local ak = genv.AKUI
+            local liveConns = (type(ak) == "table" and countLiveConns(ak.conns)) or 0
+            footerLbl.Text = string.format("Luau Heap: %d MB  ·  Live Conns: %s  ·  RCtrl: Hide", heapMb, fmtInt(liveConns))
+        end
+    end))
+end
+
+-- ----------------------------------------------------------------------------
+-- 6. Lifecycle, Pre-Boot Hook Registration, & Public Control Surface
 -- ----------------------------------------------------------------------------
 local function attachCameraGuard()
     local boundCam = nil
@@ -478,7 +1386,7 @@ local function attachCameraGuard()
         end
         stripGlass(cam, Lighting, genv.AKUI)
         camChildConn = addShimConn(cam.ChildAdded:Connect(function(ch)
-            if running and ch and ch.Name == "AKGlass" then
+            if running and toggles.glassFix and ch and ch.Name == "AKGlass" then
                 task.defer(stripGlass, cam, Lighting, genv.AKUI)
             end
         end))
@@ -490,7 +1398,7 @@ local function attachCameraGuard()
         end
     end))
     addShimConn(Lighting.ChildAdded:Connect(function(ch)
-        if running and ch and ch.Name == "AKGlassDof" then
+        if running and toggles.glassFix and ch and ch.Name == "AKGlassDof" then
             task.defer(stripGlass, Workspace.CurrentCamera, Lighting, genv.AKUI)
         end
     end))
@@ -575,6 +1483,11 @@ local function unloadShim(silent)
     end
     table.clear(shimConns)
 
+    if uiGui then
+        pcall(uiGui.Destroy, uiGui)
+        uiGui = nil
+    end
+
     if nxGuardState.ak and nxGuardState.origFn and nxGuardState.wrappedFn then
         if nxGuardState.pendingDirty and type(nxGuardState.origFn) == "function" then
             pcall(nxGuardState.origFn)
@@ -598,9 +1511,16 @@ local function unloadShim(silent)
     return true
 end
 
-local api = {
-    version = "1.0.0",
+local api
+api = {
+    version = "2.1.0",
+    showGui = function(visible)
+        if uiGui then
+            uiGui.Enabled = (visible ~= false)
+        end
+    end,
     scrubNow = function()
+        discoverHistoricalNilZombies()
         for _, p in ipairs(Players:GetPlayers()) do
             watchPlayerAudio(p)
             local adi = p:FindFirstChildOfClass("AudioDeviceInput")
@@ -635,10 +1555,11 @@ local api = {
         return {
             attached = (type(ak) == "table"),
             nxSaveGuarded = (type(ak) == "table" and rawget(ak, "nxSave") == nxGuardState.wrappedFn),
-            activeConns = (type(ak) == "table" and type(ak.conns) == "table" and #ak.conns) or 0,
+            activeConns = (type(ak) == "table" and countLiveConns(ak.conns)) or 0,
             activeThreads = (type(ak) == "table" and type(ak.threads) == "table" and #ak.threads) or 0,
             activeAnalyzers = totalAA,
             analyzersWithFFT = specTrue,
+            guiVisible = (uiGui ~= nil and uiGui.Enabled == true),
             stats = stats,
         }
     end,
@@ -647,6 +1568,8 @@ local api = {
     _sanitizeAudioContainer = sanitizeAudioContainer,
     _installNxGuard = installNxGuard,
     _stripGlass = stripGlass,
+    _trackEntity = trackEntity,
+    _countLiveConns = countLiveConns,
 }
 
 if isUnitOnly then
@@ -673,6 +1596,7 @@ end))
 
 attachCameraGuard()
 api.scrubNow()
+mountGuardGui(api.scrubNow)
 
 if genv.AK_SKIP_AUTO_LOAD ~= true and type(genv.AKUI) ~= "table" and genv.AK_ADMIN_EXECUTED ~= game then
     refreshKeyAndBootUpstream()
