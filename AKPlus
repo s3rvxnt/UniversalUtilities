@@ -1004,6 +1004,13 @@ local function createFastMembraneEnv(targetEnv)
     local sharedMethodWrappers = setmetatable({}, { __mode = "k" })
     local wrapMembraneValue
 
+    local function membraneTostring(self)
+        return tostring(membraneProxyToReal[self] or self)
+    end
+    local function membraneEq(a, b)
+        return unwrapMembraneVal(a) == unwrapMembraneVal(b)
+    end
+
     local function wrapSignal(realSig)
         realSig = membraneProxyToReal[realSig] or realSig
         local existing = membraneRealToProxy[realSig]
@@ -1051,7 +1058,8 @@ local function createFastMembraneEnv(targetEnv)
             end
             return realSig[k]
         end
-        mt.__tostring = function() return tostring(realSig) end
+        mt.__tostring = membraneTostring
+        mt.__eq = membraneEq
         return proxy
     end
 
@@ -1102,8 +1110,8 @@ local function createFastMembraneEnv(targetEnv)
                 local rawTarget = membraneProxyToReal[v] or v
                 rawTarget[k] = unwrapMembraneVal(newVal)
             end
-            mt.__tostring = function() return tostring(membraneProxyToReal[v] or v) end
-            mt.__eq = function(a, b) return unwrapMembraneVal(a) == unwrapMembraneVal(b) end
+            mt.__tostring = membraneTostring
+            mt.__eq = membraneEq
             return proxy
         elseif t == "RBXScriptSignal" then
             return wrapSignal(v)
@@ -1138,8 +1146,8 @@ local function createFastMembraneEnv(targetEnv)
                 end
                 return wrapMembraneValue(rawField)
             end
-            mt.__tostring = function() return tostring(membraneProxyToReal[v] or v) end
-            mt.__eq = function(a, b) return unwrapMembraneVal(a) == unwrapMembraneVal(b) end
+            mt.__tostring = membraneTostring
+            mt.__eq = membraneEq
             return proxy
         elseif t == "RaycastResult" then
             local existing = membraneRealToProxy[v]
@@ -1152,7 +1160,8 @@ local function createFastMembraneEnv(targetEnv)
             mt.__index = function(_, k)
                 return wrapMembraneValue((membraneProxyToReal[v] or v)[k])
             end
-            mt.__tostring = function() return tostring(membraneProxyToReal[v] or v) end
+            mt.__tostring = membraneTostring
+            mt.__eq = membraneEq
             return proxy
         elseif t == "RaycastParams" or t == "OverlapParams" then
             local existing = membraneRealToProxy[v]
@@ -1181,12 +1190,13 @@ local function createFastMembraneEnv(targetEnv)
             mt.__newindex = function(_, k, newVal)
                 (membraneProxyToReal[v] or v)[k] = unwrapMembraneVal(newVal)
             end
-            mt.__tostring = function() return tostring(membraneProxyToReal[v] or v) end
+            mt.__tostring = membraneTostring
+            mt.__eq = membraneEq
             return proxy
         elseif t == "table" and getmetatable(v) == nil then
             local isFrozen = (table.isfrozen ~= nil and table.isfrozen(v) == true)
             local n = #v
-            if n > 0 and n <= 4096 then
+            if n > 0 then
                 local e1 = rawget(v, 1)
                 local t1 = e1 ~= nil and origRawTypeof(e1) or nil
                 if n <= 32 or t1 == "Instance" or t1 == "InstanceHandle" or t1 == "RaycastResult" then
@@ -1222,7 +1232,7 @@ local function createFastMembraneEnv(targetEnv)
                     local copy = nil
                     for dk, dv in next, v do
                         checked += 1
-                        if checked > 16 then break end
+                        if checked > 128 then break end
                         local et = dv ~= nil and origRawTypeof(dv) or nil
                         if et == "Instance" or et == "InstanceHandle" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
                             if not copy then
@@ -1239,7 +1249,7 @@ local function createFastMembraneEnv(targetEnv)
                 else
                     for dk, dv in next, v do
                         checked += 1
-                        if checked > 16 then break end
+                        if checked > 128 then break end
                         local et = dv ~= nil and origRawTypeof(dv) or nil
                         if et == "Instance" or et == "InstanceHandle" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
                             rawset(v, dk, wrapMembraneValue(dv))
@@ -1611,17 +1621,24 @@ local function createFastMembraneEnv(targetEnv)
         return function(...) return fn(...) end
     end) or nil
 
+    local rawScriptInst = baseEnv.script or script
+    local sandboxScript = origRawTypeof(rawScriptInst) == "Instance" and wrapMembraneValue(rawScriptInst) or nil
+    local rawPluginInst = baseEnv.plugin or plugin
+    local sandboxPlugin = origRawTypeof(rawPluginInst) == "Instance" and wrapMembraneValue(rawPluginInst) or nil
+
     local execOverrides = {
         game = sandboxGame,
         Game = sandboxGame,
         workspace = sandboxWorkspace,
         Workspace = sandboxWorkspace,
+        script = sandboxScript,
+        plugin = sandboxPlugin,
         Instance = sandboxInstance,
         InstanceHandle = sandboxInstanceHandle,
         Content = sandboxContent,
         RaycastParams = sandboxRaycastParams,
         OverlapParams = sandboxOverlapParams,
-        TweenInfo = origTweenInfo,
+        TweenInfo = baseEnv.TweenInfo or origTweenInfo,
         typeof = wrappedTypeof,
         require = wrappedRequire,
         debug = sandboxDebug,
@@ -1639,6 +1656,7 @@ local function createFastMembraneEnv(targetEnv)
         set_fps_cap = wrappedSetFpsCap,
     }
     for _, fnKey in ipairs({
+        "settings", "UserSettings", "stats",
         "firetouchinterest", "fireclickdetector", "fireproximityprompt",
         "firesignal", "replicatesignal", "getconnections",
         "sethiddenproperty", "gethiddenproperty", "setscriptable", "isscriptable",
@@ -1664,7 +1682,7 @@ local function createFastMembraneEnv(targetEnv)
             renvProxy = setmetatable({}, {
                 __index = function(_, k)
                     local ov = execOverrides[k]
-                    if ov ~= nil and (k == "game" or k == "Game" or k == "workspace" or k == "Workspace" or k == "Instance" or k == "InstanceHandle" or k == "Content" or k == "RaycastParams" or k == "OverlapParams" or k == "typeof" or k == "require" or k == "debug") then
+                    if ov ~= nil and (k == "game" or k == "Game" or k == "workspace" or k == "Workspace" or k == "script" or k == "plugin" or k == "settings" or k == "UserSettings" or k == "stats" or k == "Instance" or k == "InstanceHandle" or k == "Content" or k == "RaycastParams" or k == "OverlapParams" or k == "typeof" or k == "require" or k == "debug") then
                         return ov
                     end
                     return realRenv[k]
@@ -1848,7 +1866,7 @@ end
 
 local api
 api = {
-    version = "2.4.4",
+    version = "2.4.5",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
