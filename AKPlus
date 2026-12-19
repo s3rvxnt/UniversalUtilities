@@ -1345,15 +1345,96 @@ local function createFastMembraneEnv(targetEnv)
     end)
 
     local rawHui = baseEnv.gethui or origGethuiFn
-    local wrappedGethui = registerCC("gethui", function()
+    local wrappedGethui
+    do
+        local CHAM_CLASSES = {
+            Highlight = true, BoxHandleAdornment = true, CylinderHandleAdornment = true,
+            SphereHandleAdornment = true, ConeHandleAdornment = true, LineHandleAdornment = true,
+            ImageHandleAdornment = true, WireframeHandleAdornment = true,
+            SelectionBox = true, SelectionSphere = true,
+        }
+        local function isValidRenderableHui(h)
+            if origRawTypeof(h) ~= "Instance" then return false end
+            local okD, inCore = pcall(h.IsDescendantOf, h, CoreGui)
+            if not ((h == CoreGui) or (okD and inCore == true)) then return false end
+            local cur = h
+            while cur and cur ~= CoreGui do
+                local okC, cls = pcall(function() return cur.ClassName end)
+                if okC and cls == "ScreenGui" then
+                    local okE, en = pcall(function() return cur.Enabled end)
+                    if okE and en == false then return false end
+                end
+                local okP, par = pcall(function() return cur.Parent end)
+                cur = okP and par or nil
+            end
+            return true
+        end
+        local safeHuiRoot = nil
+        local function getRenderableHuiRoot()
+            if safeHuiRoot and isValidRenderableHui(safeHuiRoot) then return safeHuiRoot end
+            local host = CoreGui:FindFirstChild("RobloxGui")
+            if not isValidRenderableHui(host) then host = CoreGui end
+            local ex = host:FindFirstChild("_RbxRenderHui")
+            if ex and isValidRenderableHui(ex) then
+                safeHuiRoot = ex
+                return ex
+            end
+            local folder = origInstanceNew("Folder")
+            folder.Name = "_RbxRenderHui"
+            if pcall(function() folder.Parent = host end) and isValidRenderableHui(folder) then
+                safeHuiRoot = folder
+                return folder
+            end
+            if pcall(function() folder.Parent = CoreGui end) and isValidRenderableHui(folder) then
+                safeHuiRoot = folder
+                return folder
+            end
+            return CoreGui
+        end
+        local function rescueCham(inst, targetRoot)
+            local rawInst = (inst ~= nil and membraneProxyToReal[inst]) or inst
+            if origRawTypeof(rawInst) ~= "Instance" then return end
+            local okC, cls = pcall(function() return rawInst.ClassName end)
+            if not okC or not CHAM_CLASSES[cls] then return end
+            pcall(function()
+                local ad = rawInst.Adornee
+                if ad ~= nil and origRawTypeof(ad) == "Instance" and not ad:IsDescendantOf(origRawWorkspace) then
+                    rawInst:Destroy()
+                    return
+                end
+                if not isValidRenderableHui(rawInst) and not rawInst:IsDescendantOf(origRawWorkspace) then
+                    rawInst.Parent = targetRoot or getRenderableHuiRoot()
+                end
+            end)
+        end
         if type(rawHui) == "function" and not cclosureNames[rawHui] then
-            local ok, h = pcall(rawHui)
-            if ok and origRawTypeof(h) == "Instance" then
-                return wrapMembraneValue(h)
+            local okB, candHui = pcall(rawHui)
+            local rawCand = (candHui ~= nil and membraneProxyToReal[candHui]) or candHui
+            if okB and origRawTypeof(rawCand) == "Instance" and not isValidRenderableHui(rawCand) then
+                local dest = getRenderableHuiRoot()
+                local okKids, list = pcall(rawCand.GetDescendants, rawCand)
+                if okKids and type(list) == "table" then
+                    for i = 1, #list do rescueCham(list[i], dest) end
+                end
+                local okSig, sig = pcall(function() return rawCand.DescendantAdded end)
+                if okSig and origRawTypeof(sig) == "RBXScriptSignal" then
+                    addShimConn(sig:Connect(function(d)
+                        if running then task.defer(rescueCham, d, getRenderableHuiRoot()) end
+                    end))
+                end
             end
         end
-        return wrapMembraneValue(CoreGui)
-    end)
+        wrappedGethui = registerCC("gethui", function()
+            if type(rawHui) == "function" and not cclosureNames[rawHui] then
+                local ok, h = pcall(rawHui)
+                local rawH = (h ~= nil and membraneProxyToReal[h]) or h
+                if ok and isValidRenderableHui(rawH) then
+                    return wrapMembraneValue(rawH)
+                end
+            end
+            return wrapMembraneValue(getRenderableHuiRoot())
+        end)
+    end
 
     local rawIsc = baseEnv.iscclosure or origIscclosureFn
     local wrappedIsc = registerCC("iscclosure", function(...)
@@ -1617,7 +1698,7 @@ end
 
 local api
 api = {
-    version = "2.4.2",
+    version = "2.4.3",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
@@ -1707,7 +1788,7 @@ if genv.AK_SKIP_AUTO_LOAD ~= true and type(genv.AKUI) ~= "table" and genv.AK_ADM
 end
 
 loopThread = task.spawn(function()
-    local waitFn = genv._KernelOrigTaskWait or task.wait
+    local waitFn = task.wait
     while running do
         pcall(function()
             local ak = genv.AKUI
