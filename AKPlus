@@ -193,11 +193,12 @@ local function watchAudioDeviceInput(adi)
 end
 
 local function trackEntity(inst, owner)
-    if typeof(inst) ~= "Instance" or inst == LocalPlayer then
+    local rawInst = (inst ~= nil and membraneProxyToReal[inst]) or inst
+    if origRawTypeof(rawInst) ~= "Instance" or rawInst == LocalPlayer then
         return
     end
-    if knownEntities[inst] == nil then
-        knownEntities[inst] = owner or true
+    if knownEntities[rawInst] == nil then
+        knownEntities[rawInst] = (owner ~= nil and membraneProxyToReal[owner]) or owner or true
     end
 end
 
@@ -373,9 +374,31 @@ end
 -- ----------------------------------------------------------------------------
 -- 4. In-Place Connection, Coroutine, & Departed-Entity Zombie Reaper
 -- ----------------------------------------------------------------------------
+local function readConnAliveFlag(conn, checkStateFirst)
+    if conn == nil then
+        return false, true
+    end
+    if checkStateFirst then
+        local okS, st = pcall(function() return conn.State end)
+        if okS and type(st) == "boolean" then return st, true end
+        local okE, en = pcall(function() return conn.Enabled end)
+        if okE and type(en) == "boolean" then return en, true end
+        local okC, cn = pcall(function() return conn.Connected end)
+        if okC and type(cn) == "boolean" then return cn, true end
+    else
+        local okC, cn = pcall(function() return conn.Connected end)
+        if okC and type(cn) == "boolean" then return cn, true end
+        local okS, st = pcall(function() return conn.State end)
+        if okS and type(st) == "boolean" then return st, true end
+        local okE, en = pcall(function() return conn.Enabled end)
+        if okE and type(en) == "boolean" then return en, true end
+    end
+    return true, false
+end
+
 local function hasLiveSignalConn(sig)
     local gc = getconnections or genv.getconnections
-    if type(gc) ~= "function" or typeof(sig) ~= "RBXScriptSignal" then
+    if type(gc) ~= "function" or origRawTypeof(sig) ~= "RBXScriptSignal" then
         return false
     end
     local ok, list = pcall(gc, sig)
@@ -383,7 +406,8 @@ local function hasLiveSignalConn(sig)
         return false
     end
     for i = 1, #list do
-        if list[i].Connected ~= false then
+        local alive = readConnAliveFlag(list[i], true)
+        if alive then
             return true
         end
     end
@@ -403,20 +427,25 @@ local function discoverHistoricalNilZombies()
     local hasGc = (type(getconnections or genv.getconnections) == "function")
     for i = 1, #nilList do
         local inst = nilList[i]
-        if typeof(inst) == "Instance" and inst.Parent == nil and knownEntities[inst] == nil then
-            local cls = inst.ClassName
-            if cls == "Player" and inst ~= LocalPlayer then
-                if not hasGc or hasLiveSignalConn(inst.CharacterAdded) or hasLiveSignalConn(inst.Chatted) then
-                    knownEntities[inst] = true
-                    found = found + 1
+        local rawInst = (inst ~= nil and membraneProxyToReal[inst]) or inst
+        if origRawTypeof(rawInst) == "Instance" and knownEntities[rawInst] == nil then
+            pcall(function()
+                if rawInst.Parent == nil then
+                    local cls = rawInst.ClassName
+                    if cls == "Player" and rawInst ~= LocalPlayer then
+                        if not hasGc or hasLiveSignalConn(rawInst.CharacterAdded) or hasLiveSignalConn(rawInst.Chatted) then
+                            knownEntities[rawInst] = true
+                            found = found + 1
+                        end
+                    elseif cls == "Model" then
+                        local hum = rawInst:FindFirstChildOfClass("Humanoid")
+                        if hum and (hasLiveSignalConn(hum.Died) or hasLiveSignalConn(hum.HealthChanged)) then
+                            knownEntities[rawInst] = true
+                            found = found + 1
+                        end
+                    end
                 end
-            elseif cls == "Model" then
-                local hum = inst:FindFirstChildOfClass("Humanoid")
-                if hum and (hasLiveSignalConn(hum.Died) or hasLiveSignalConn(hum.HealthChanged)) then
-                    knownEntities[inst] = true
-                    found = found + 1
-                end
-            end
+            end)
         end
     end
     return found
@@ -425,16 +454,21 @@ end
 local function reapDetachedEntities(liveInsts, activeChars)
     local toReap = nil
     for inst, owner in pairs(knownEntities) do
-        if typeof(inst) == "Instance" and inst ~= LocalPlayer then
-            local stillActive = (liveInsts[inst] == true)
-                or (activeChars[inst] == true)
-                or inst:IsDescendantOf(game)
-            if not stillActive and typeof(owner) == "Instance" and owner.Parent == Players and owner.Character == inst then
-                stillActive = true
+        local rawInst = (inst ~= nil and membraneProxyToReal[inst]) or inst
+        local rawOwner = (owner ~= nil and membraneProxyToReal[owner]) or owner
+        if origRawTypeof(rawInst) == "Instance" and rawInst ~= LocalPlayer then
+            local stillActive = (liveInsts[rawInst] == true)
+                or (activeChars[rawInst] == true)
+                or rawInst:IsDescendantOf(origRawGame)
+            if not stillActive and origRawTypeof(rawOwner) == "Instance" and rawOwner.Parent == Players then
+                local ownerChar = rawOwner.Character
+                if (membraneProxyToReal[ownerChar] or ownerChar) == rawInst then
+                    stillActive = true
+                end
             end
             if stillActive then
                 detachedGrace[inst] = nil
-            elseif inst.Parent == nil then
+            elseif rawInst.Parent == nil then
                 if detachedGrace[inst] == true then
                     if not toReap then toReap = {} end
                     toReap[#toReap + 1] = inst
@@ -449,9 +483,10 @@ local function reapDetachedEntities(liveInsts, activeChars)
     end
     for i = 1, #toReap do
         local inst = toReap[i]
+        local rawInst = (inst ~= nil and membraneProxyToReal[inst]) or inst
         knownEntities[inst] = nil
         detachedGrace[inst] = nil
-        pcall(inst.Destroy, inst)
+        pcall(rawInst.Destroy, rawInst)
     end
     stats.zombiesDestroyed = stats.zombiesDestroyed + #toReap
     return #toReap
@@ -465,8 +500,13 @@ local function compactConns(conns)
         local c = conns[readIdx]
         local rawC = (c ~= nil and membraneProxyToReal[c]) or c
         local keep = false
-        if origRawTypeof(rawC) == "RBXScriptConnection" then
-            keep = (rawC.Connected == true)
+        local ct = origRawTypeof(rawC)
+        if ct == "RBXScriptConnection" then
+            local alive = readConnAliveFlag(rawC, false)
+            keep = (alive == true)
+        elseif ct == "Connection" or ct == "userdata" then
+            local alive, matched = readConnAliveFlag(rawC, true)
+            keep = (not matched) or (alive == true)
         elseif c ~= nil then
             keep = true
         end
@@ -495,8 +535,14 @@ local function countLiveConns(conns)
         for i = snap.baseIdx + 1, n do
             local c = conns[i]
             local rawC = (c ~= nil and membraneProxyToReal[c]) or c
-            if origRawTypeof(rawC) == "RBXScriptConnection" then
-                if rawC.Connected == true then
+            local ct = origRawTypeof(rawC)
+            if ct == "RBXScriptConnection" then
+                if readConnAliveFlag(rawC, false) == true then
+                    tailLive = tailLive + 1
+                end
+            elseif ct == "Connection" or ct == "userdata" then
+                local alive, matched = readConnAliveFlag(rawC, true)
+                if (not matched) or alive == true then
                     tailLive = tailLive + 1
                 end
             elseif c ~= nil then
@@ -509,8 +555,14 @@ local function countLiveConns(conns)
     for i = 1, n do
         local c = conns[i]
         local rawC = (c ~= nil and membraneProxyToReal[c]) or c
-        if origRawTypeof(rawC) == "RBXScriptConnection" then
-            if rawC.Connected == true then
+        local ct = origRawTypeof(rawC)
+        if ct == "RBXScriptConnection" then
+            if readConnAliveFlag(rawC, false) == true then
+                live = live + 1
+            end
+        elseif ct == "Connection" or ct == "userdata" then
+            local alive, matched = readConnAliveFlag(rawC, true)
+            if (not matched) or alive == true then
                 live = live + 1
             end
         elseif c ~= nil then
@@ -1550,7 +1602,7 @@ end
 
 local api
 api = {
-    version = "2.4.0",
+    version = "2.4.1",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
@@ -1631,35 +1683,37 @@ addShimConn(Players.PlayerRemoving:Connect(function(p)
     end
 end))
 
-purgeStaleGuardGui()
-attachCameraGuard()
-api.scrubNow()
+pcall(purgeStaleGuardGui)
+pcall(attachCameraGuard)
+pcall(api.scrubNow)
 
-if genv.AK_SKIP_AUTO_LOAD ~= true and type(genv.AKUI) ~= "table" and genv.AK_ADMIN_EXECUTED ~= game then
+if genv.AK_SKIP_AUTO_LOAD ~= true and type(genv.AKUI) ~= "table" and genv.AK_ADMIN_EXECUTED ~= origRawGame and (genv.AK_ADMIN_EXECUTED == nil or membraneProxyToReal[genv.AK_ADMIN_EXECUTED] ~= origRawGame) then
     refreshKeyAndBootUpstream()
 end
 
 loopThread = task.spawn(function()
     local waitFn = genv._KernelOrigTaskWait or task.wait
     while running do
-        local ak = genv.AKUI
-        if type(ak) == "table" then
-            if rawget(ak, "initDone") == true and rawget(ak, "nxSave") ~= nxGuardState.wrappedFn then
-                installNxGuard(ak, nil, NX_SAVE_COOLDOWN)
+        pcall(function()
+            local ak = genv.AKUI
+            if type(ak) == "table" then
+                if rawget(ak, "initDone") == true and rawget(ak, "nxSave") ~= nxGuardState.wrappedFn then
+                    installNxGuard(ak, nil, NX_SAVE_COOLDOWN)
+                end
+                stripGlass(Workspace.CurrentCamera, Lighting, ak)
+                scrubTarget(ak)
             end
-            stripGlass(Workspace.CurrentCamera, Lighting, ak)
-            scrubTarget(ak)
-        end
-        for _, p in ipairs(Players:GetPlayers()) do
-            local adi = p:FindFirstChildOfClass("AudioDeviceInput")
-            if adi then
-                if not watchedAdis[adi] then
-                    watchAudioDeviceInput(adi)
-                else
-                    sanitizeAudioContainer(adi, MAX_ANALYZERS_PER_ADI)
+            for _, p in ipairs(Players:GetPlayers()) do
+                local adi = p:FindFirstChildOfClass("AudioDeviceInput")
+                if adi then
+                    if not watchedAdis[adi] then
+                        watchAudioDeviceInput(adi)
+                    else
+                        sanitizeAudioContainer(adi, MAX_ANALYZERS_PER_ADI)
+                    end
                 end
             end
-        end
+        end)
         waitFn(SCRUB_INTERVAL)
     end
 end)
