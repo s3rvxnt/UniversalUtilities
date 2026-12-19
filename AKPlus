@@ -909,11 +909,16 @@ local function upgradeAkStage1LoopPatcher(loaderSrc)
         '{"trHook","trLiveCand","reanimRun","vcRun","vcBuild"}',
         '{"trHook","trLiveCand","reanimRun","vcRun","vcBuild","nxSave"}'
     )
+    if needsExecutorCompat(genv) then
+        loaderSrc = loaderSrc:gsub("and%(dV or dW or dX or not bC%)", "and(true)")
+    end
     return loaderSrc
 end
 
 local origInstanceTable = Instance
 local origInstanceNew = Instance.new
+local origInstanceHandle = InstanceHandle
+local origContentTable = Content
 local origRaycastParams = RaycastParams
 local origOverlapParams = OverlapParams
 local origTweenInfo = TweenInfo
@@ -994,6 +999,7 @@ end
 
 local function createFastMembraneEnv(targetEnv)
     local baseEnv = type(targetEnv) == "table" and targetEnv or genv
+    pcall(function() baseEnv._AKMembraneProxyToReal = membraneProxyToReal end)
     local registerCC = makePureCloakedCClosure()
     local sharedMethodWrappers = setmetatable({}, { __mode = "k" })
     local wrapMembraneValue
@@ -1072,9 +1078,7 @@ local function createFastMembraneEnv(targetEnv)
                 local rawVal = rawTarget[k]
                 local vt = origRawTypeof(rawVal)
                 if vt == "function" then
-                    local okCls, clsName = pcall(function() return rawTarget.ClassName end)
-                    local mKey = (okCls and type(clsName) == "string") and (clsName .. "\0" .. tostring(k)) or rawVal
-                    local m = sharedMethodWrappers[mKey]
+                    local m = sharedMethodWrappers[rawVal]
                     if not m then
                         m = registerCC(tostring(k), function(...)
                             local pc = table.pack(rawVal(unwrapMembraneArgs(...)))
@@ -1083,7 +1087,7 @@ local function createFastMembraneEnv(targetEnv)
                             for i = 1, pc.n do pc[i] = wrapMembraneValue(pc[i]) end
                             return table.unpack(pc, 1, pc.n)
                         end)
-                        sharedMethodWrappers[mKey] = m
+                        sharedMethodWrappers[rawVal] = m
                     end
                     instMethods[k] = m
                     return m
@@ -1103,6 +1107,40 @@ local function createFastMembraneEnv(targetEnv)
             return proxy
         elseif t == "RBXScriptSignal" then
             return wrapSignal(v)
+        elseif t == "InstanceHandle" then
+            local existing = membraneRealToProxy[v]
+            if existing then return existing end
+            local proxy = newproxy(true)
+            membraneProxyToReal[proxy] = v
+            membraneRealToProxy[v] = proxy
+            local ihMethods = {}
+            local mt = getmetatable(proxy)
+            mt.__metatable = "The metatable is locked"
+            mt.__index = function(_, k)
+                local cached = ihMethods[k]
+                if cached then return cached end
+                local rawTarget = membraneProxyToReal[v] or v
+                local rawField = rawTarget[k]
+                if type(rawField) == "function" then
+                    local m = sharedMethodWrappers[rawField]
+                    if not m then
+                        m = registerCC(tostring(k), function(...)
+                            local pc = table.pack(rawField(unwrapMembraneArgs(...)))
+                            if pc.n == 0 then return end
+                            if pc.n == 1 then return wrapMembraneValue(pc[1]) end
+                            for i = 1, pc.n do pc[i] = wrapMembraneValue(pc[i]) end
+                            return table.unpack(pc, 1, pc.n)
+                        end)
+                        sharedMethodWrappers[rawField] = m
+                    end
+                    ihMethods[k] = m
+                    return m
+                end
+                return wrapMembraneValue(rawField)
+            end
+            mt.__tostring = function() return tostring(membraneProxyToReal[v] or v) end
+            mt.__eq = function(a, b) return unwrapMembraneVal(a) == unwrapMembraneVal(b) end
+            return proxy
         elseif t == "RaycastResult" then
             local existing = membraneRealToProxy[v]
             if existing then return existing end
@@ -1151,13 +1189,13 @@ local function createFastMembraneEnv(targetEnv)
             if n > 0 and n <= 4096 then
                 local e1 = rawget(v, 1)
                 local t1 = e1 ~= nil and origRawTypeof(e1) or nil
-                if n <= 32 or t1 == "Instance" or t1 == "RaycastResult" then
+                if n <= 32 or t1 == "Instance" or t1 == "InstanceHandle" or t1 == "RaycastResult" then
                     if isFrozen then
                         local copy = nil
                         for i = 1, n do
                             local elem = rawget(v, i)
                             local et = elem ~= nil and origRawTypeof(elem) or nil
-                            if et == "Instance" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
+                            if et == "Instance" or et == "InstanceHandle" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
                                 if not copy then
                                     copy = table.clone and table.clone(v) or table.move(v, 1, n, 1, table.create(n))
                                 end
@@ -1172,9 +1210,39 @@ local function createFastMembraneEnv(targetEnv)
                         for i = 1, n do
                             local elem = rawget(v, i)
                             local et = elem ~= nil and origRawTypeof(elem) or nil
-                            if et == "Instance" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
+                            if et == "Instance" or et == "InstanceHandle" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
                                 rawset(v, i, wrapMembraneValue(elem))
                             end
+                        end
+                    end
+                end
+            elseif n == 0 and next(v) ~= nil then
+                local checked = 0
+                if isFrozen then
+                    local copy = nil
+                    for dk, dv in next, v do
+                        checked += 1
+                        if checked > 16 then break end
+                        local et = dv ~= nil and origRawTypeof(dv) or nil
+                        if et == "Instance" or et == "InstanceHandle" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
+                            if not copy then
+                                copy = {}
+                                for pk, pv in next, v do copy[pk] = pv end
+                            end
+                            rawset(copy, dk, wrapMembraneValue(dv))
+                        end
+                    end
+                    if copy then
+                        if table.freeze then pcall(table.freeze, copy) end
+                        return copy
+                    end
+                else
+                    for dk, dv in next, v do
+                        checked += 1
+                        if checked > 16 then break end
+                        local et = dv ~= nil and origRawTypeof(dv) or nil
+                        if et == "Instance" or et == "InstanceHandle" or et == "RaycastResult" or et == "RaycastParams" or et == "OverlapParams" then
+                            rawset(v, dk, wrapMembraneValue(dv))
                         end
                     end
                 end
@@ -1280,6 +1348,33 @@ local function createFastMembraneEnv(targetEnv)
     }
     for ik, iv in pairs(origInstanceTable) do
         if sandboxInstance[ik] == nil then sandboxInstance[ik] = iv end
+    end
+
+    local rawInstanceHandle = (type(baseEnv.InstanceHandle) == "table" and baseEnv.InstanceHandle) or origInstanceHandle
+    local sandboxInstanceHandle = (type(rawInstanceHandle) == "table" and type(rawInstanceHandle.new) == "function") and {
+        new = registerCC("new", function(...)
+            if select("#", ...) == 0 then
+                return wrapMembraneValue(rawInstanceHandle.new())
+            end
+            return wrapMembraneValue(rawInstanceHandle.new(unwrapMembraneArgs(...)))
+        end),
+    } or nil
+    if sandboxInstanceHandle then
+        for hk, hv in pairs(rawInstanceHandle) do
+            if sandboxInstanceHandle[hk] == nil then sandboxInstanceHandle[hk] = hv end
+        end
+    end
+
+    local rawContent = (type(baseEnv.Content) == "table" and baseEnv.Content) or origContentTable
+    local sandboxContent = (type(rawContent) == "table" and type(rawContent.fromObject) == "function") and {
+        fromObject = registerCC("fromObject", function(...)
+            return wrapMembraneValue(rawContent.fromObject(unwrapMembraneArgs(...)))
+        end),
+    } or nil
+    if sandboxContent then
+        for ck, cv in pairs(rawContent) do
+            if sandboxContent[ck] == nil then sandboxContent[ck] = cv end
+        end
     end
 
     local sandboxRaycastParams = origRaycastParams and {
@@ -1505,12 +1600,25 @@ local function createFastMembraneEnv(targetEnv)
         return ok and res or nil
     end) or nil
 
+    local rawCloneFn = baseEnv.clonefunction or clonefunction
+    local wrappedClonefunction = type(rawCloneFn) == "function" and registerCC("clonefunction", function(fn)
+        if type(fn) ~= "function" then return rawCloneFn(fn) end
+        if cclosureNames[fn] ~= nil then
+            return registerCC(cclosureNames[fn], function(...) return fn(...) end)
+        end
+        local ok, cloned = pcall(rawCloneFn, fn)
+        if ok and type(cloned) == "function" then return cloned end
+        return function(...) return fn(...) end
+    end) or nil
+
     local execOverrides = {
         game = sandboxGame,
         Game = sandboxGame,
         workspace = sandboxWorkspace,
         Workspace = sandboxWorkspace,
         Instance = sandboxInstance,
+        InstanceHandle = sandboxInstanceHandle,
+        Content = sandboxContent,
         RaycastParams = sandboxRaycastParams,
         OverlapParams = sandboxOverlapParams,
         TweenInfo = origTweenInfo,
@@ -1521,6 +1629,7 @@ local function createFastMembraneEnv(targetEnv)
         cloneref = wrappedCloneref,
         clonereference = wrappedCloneref,
         compareinstances = wrappedCompare,
+        clonefunction = wrappedClonefunction,
         gethui = wrappedGethui,
         iscclosure = wrappedIsc,
         islclosure = wrappedIsl,
@@ -1534,12 +1643,38 @@ local function createFastMembraneEnv(targetEnv)
         "firesignal", "replicatesignal", "getconnections",
         "sethiddenproperty", "gethiddenproperty", "setscriptable", "isscriptable",
         "getnilinstances", "getinstances", "getscripts", "getrunningscripts",
-        "getloadedmodules", "getsenv", "isnetworkowner",
+        "getloadedmodules", "getsenv", "getmenv", "getcallingscript",
+        "getscriptbytecode", "getscripthash", "getscriptclosure",
+        "getcallbackvalue", "decompile", "saveinstance",
+        "isnetworkowner", "setsimulationradius", "setsimradius",
     }) do
         local rawFn = baseEnv[fnKey]
         if type(rawFn) == "function" then
             execOverrides[fnKey] = wrapPassExecFn(fnKey, rawFn)
         end
+    end
+
+    local rawGetrenv = baseEnv.getrenv or getrenv
+    if type(rawGetrenv) == "function" then
+        local renvProxy = nil
+        execOverrides.getrenv = registerCC("getrenv", function()
+            if renvProxy then return renvProxy end
+            local ok, realRenv = pcall(rawGetrenv)
+            if not ok or type(realRenv) ~= "table" then return memEnv end
+            renvProxy = setmetatable({}, {
+                __index = function(_, k)
+                    local ov = execOverrides[k]
+                    if ov ~= nil and (k == "game" or k == "Game" or k == "workspace" or k == "Workspace" or k == "Instance" or k == "InstanceHandle" or k == "Content" or k == "RaycastParams" or k == "OverlapParams" or k == "typeof" or k == "require" or k == "debug") then
+                        return ov
+                    end
+                    return realRenv[k]
+                end,
+                __newindex = function(_, k, val)
+                    realRenv[k] = val
+                end,
+            })
+            return renvProxy
+        end)
     end
 
     local wrappedGetgenv = registerCC("getgenv", function()
@@ -1584,9 +1719,16 @@ local function applyExecutorCompat(targetEnv, loaderSrc)
     end
 
     local memEnv, overrides = createFastMembraneEnv(e)
+    local rootEnv = (e == genv and getfenv and getfenv(0)) or nil
+    if type(rootEnv) == "table" and rootEnv ~= e then
+        pcall(function() if setreadonly then setreadonly(rootEnv, false) end end)
+    end
     for k, v in pairs(overrides) do
         if k ~= "getgenv" then
             pcall(function() e[k] = v end)
+            if type(rootEnv) == "table" and rootEnv ~= e then
+                pcall(rawset, rootEnv, k, v)
+            end
         end
     end
     e._AKFastMembraneEnv = memEnv
@@ -1645,11 +1787,19 @@ local function refreshKeyAndBootUpstream()
     local loaderSrc = upgradeAkStage1LoopPatcher(origRawGame:HttpGet("https://absent.wtf/AKADMIN.lua"))
     if useCompat then
         local memEnv, overrides = createFastMembraneEnv(genv)
+        local rootEnv = getfenv and getfenv(0) or nil
+        if type(rootEnv) == "table" and rootEnv ~= genv then
+            pcall(function() if setreadonly then setreadonly(rootEnv, false) end end)
+        end
         for k, v in pairs(overrides) do
             if k ~= "getgenv" then
                 pcall(function() genv[k] = v end)
+                if type(rootEnv) == "table" and rootEnv ~= genv then
+                    pcall(rawset, rootEnv, k, v)
+                end
             end
         end
+        genv._AKFastMembraneEnv = memEnv
         stats.execCompatApplied = true
         local loaderFn = memEnv.loadstring(loaderSrc)
         if type(loaderFn) == "function" then
@@ -1698,7 +1848,7 @@ end
 
 local api
 api = {
-    version = "2.4.3",
+    version = "2.4.4",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
