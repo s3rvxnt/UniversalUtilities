@@ -236,8 +236,18 @@ end
 -- ----------------------------------------------------------------------------
 -- 2. Tamper-Safe AKUI Snapshot Discovery & nxSave Coalescer
 -- ----------------------------------------------------------------------------
+local attemptedSnapLookup = setmetatable({}, { __mode = "k" })
+local didInitialNilZombieScan = false
+
 local function findAkTamperSnapshot(ak)
     if type(ak) ~= "table" then return nil end
+    if stats.execCompatApplied or needsExecutorCompat(genv) then
+        return nil
+    end
+    if attemptedSnapLookup[ak] then
+        return nil
+    end
+    attemptedSnapLookup[ak] = true
     local gc = getgc or genv.getgc
     local dbg = debug or genv.debug
     local gu = type(dbg) == "table" and dbg.getupvalues or nil
@@ -415,6 +425,13 @@ local function hasLiveSignalConn(sig)
 end
 
 local function discoverHistoricalNilZombies()
+    if didInitialNilZombieScan then
+        return 0
+    end
+    didInitialNilZombieScan = true
+    if not isUnitOnly and (stats.execCompatApplied or needsExecutorCompat(genv)) then
+        return 0
+    end
     local gni = getnilinstances or genv.getnilinstances
     if type(gni) ~= "function" then
         return 0
@@ -884,10 +901,15 @@ local function upgradeAkStage1LoopPatcher(loaderSrc)
     if type(loaderSrc) ~= "string" then
         return loaderSrc
     end
-    return loaderSrc:gsub(
+    loaderSrc = loaderSrc:gsub(
         ':gsub%("while true do F%%%[7295896%%%]%=W;","while true do _akc%+=1;if _akc>=64 then _akc=0;_RbxUIY%(64%)end;F%[7295896%]=W;"%)',
         ':gsub("while true do ([%%a_][%%w_]*)%%[(%%d+)%%]=([%%a_][%%w_]*);","while true do _akc+=1;if _akc>=64 then _akc=0;_RbxUIY(64)end;%%1[%%2]=%%3;")'
     )
+    loaderSrc = loaderSrc:gsub(
+        '{"trHook","trLiveCand","reanimRun","vcRun","vcBuild"}',
+        '{"trHook","trLiveCand","reanimRun","vcRun","vcBuild","nxSave"}'
+    )
+    return loaderSrc
 end
 
 local origInstanceTable = Instance
@@ -956,29 +978,14 @@ local function unwrapMembraneArgs(...)
     return table.unpack(out, 1, n)
 end
 
-local function makeNativeOrWrappedCClosure(rawNcc)
-    local okTest = false
-    if type(rawNcc) == "function" and not cclosureNames[rawNcc] then
-        local okW, wFn = pcall(rawNcc, function(a, b) return a, b end)
-        if okW and type(wFn) == "function" then
-            local okR, r1, r2 = pcall(wFn, 11, 22)
-            okTest = (okR and r1 == 11 and r2 == 22)
-        end
-    end
+local function makePureCloakedCClosure()
+    -- Never delegate membrane closures to low-UNC executor C++ newcclosure:
+    -- avoids fixed C++ trampoline pool overflows and C-boundary yield stack crashes while remaining [C]-cloaked via cclosureNames.
     return function(name, fn)
         if type(fn) ~= "function" then return fn end
-        if cclosureNames[fn] then return fn end
-        local wrapped = nil
-        if okTest then
-            local okW, w = pcall(rawNcc, fn)
-            if okW and type(w) == "function" then
-                wrapped = w
-            end
-        end
-        if not wrapped then
-            wrapped = function(...)
-                return fn(...)
-            end
+        if cclosureNames[fn] ~= nil then return fn end
+        local wrapped = function(...)
+            return fn(...)
         end
         cclosureNames[wrapped] = tostring(name or "")
         return wrapped
@@ -987,8 +994,8 @@ end
 
 local function createFastMembraneEnv(targetEnv)
     local baseEnv = type(targetEnv) == "table" and targetEnv or genv
-    local rawNcc = baseEnv.newcclosure or origNewcclosureFn
-    local registerCC = makeNativeOrWrappedCClosure(rawNcc)
+    local registerCC = makePureCloakedCClosure()
+    local sharedMethodWrappers = setmetatable({}, { __mode = "k" })
     local wrapMembraneValue
 
     local function wrapSignal(realSig)
@@ -1065,21 +1072,19 @@ local function createFastMembraneEnv(targetEnv)
                 local rawVal = rawTarget[k]
                 local vt = origRawTypeof(rawVal)
                 if vt == "function" then
-                    local m = registerCC(tostring(k), function(...)
-                        local targetInst = membraneProxyToReal[v] or v
-                        if select("#", ...) == 0 or unwrapMembraneVal((...)) ~= targetInst then
+                    local okCls, clsName = pcall(function() return rawTarget.ClassName end)
+                    local mKey = (okCls and type(clsName) == "string") and (clsName .. "\0" .. tostring(k)) or rawVal
+                    local m = sharedMethodWrappers[mKey]
+                    if not m then
+                        m = registerCC(tostring(k), function(...)
                             local pc = table.pack(rawVal(unwrapMembraneArgs(...)))
                             if pc.n == 0 then return end
                             if pc.n == 1 then return wrapMembraneValue(pc[1]) end
                             for i = 1, pc.n do pc[i] = wrapMembraneValue(pc[i]) end
                             return table.unpack(pc, 1, pc.n)
-                        end
-                        local pc = table.pack(rawVal(targetInst, unwrapMembraneArgs(select(2, ...))))
-                        if pc.n == 0 then return end
-                        if pc.n == 1 then return wrapMembraneValue(pc[1]) end
-                        for i = 1, pc.n do pc[i] = wrapMembraneValue(pc[i]) end
-                        return table.unpack(pc, 1, pc.n)
-                    end)
+                        end)
+                        sharedMethodWrappers[mKey] = m
+                    end
                     instMethods[k] = m
                     return m
                 elseif vt == "RBXScriptSignal" then
@@ -1411,6 +1416,14 @@ local function createFastMembraneEnv(targetEnv)
     local sandboxGame = wrapMembraneValue(origRawGame)
     local sandboxWorkspace = wrapMembraneValue(origRawWorkspace)
 
+    local rawSetFps = baseEnv.setfpscap or baseEnv.set_fps_cap or setfpscap or set_fps_cap
+    local wrappedSetFpsCap = type(rawSetFps) == "function" and registerCC("setfpscap", function(cap)
+        local n = tonumber(cap)
+        local safeCap = (not n or n <= 0 or n >= 999) and 999 or n
+        local ok, res = pcall(rawSetFps, safeCap)
+        return ok and res or nil
+    end) or nil
+
     local execOverrides = {
         game = sandboxGame,
         Game = sandboxGame,
@@ -1432,6 +1445,8 @@ local function createFastMembraneEnv(targetEnv)
         islclosure = wrappedIsl,
         newcclosure = wrappedNewcc,
         checkcaller = wrappedCheckcaller,
+        setfpscap = wrappedSetFpsCap,
+        set_fps_cap = wrappedSetFpsCap,
     }
     for _, fnKey in ipairs({
         "firetouchinterest", "fireclickdetector", "fireproximityprompt",
@@ -1602,7 +1617,7 @@ end
 
 local api
 api = {
-    version = "2.4.1",
+    version = "2.4.2",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
