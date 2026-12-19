@@ -1,9 +1,10 @@
 -- ============================================================================
--- AK_LeakFix_Shim.lua — Headless AK Admin v3.2 Memory, VC Audio DSP, & Freeze Guard
+-- AkPlus — Headless AK Admin v3.2 Compat, Memory, VC, & Freeze Guard
 -- ============================================================================
--- Headless zero-UI background runtime guard + 1-line loader/hot-patch.
+-- Headless zero-UI background runtime guard + Universal Low-UNC / Madium loader.
 --
--- Fixes the empirical AK Admin v3.2 performance/memory regressions:
+-- Fixes empirical AK Admin v3.2 compatibility & performance/memory regressions:
+--   0. Low-UNC / Bridge Executor Boot Fix (Madium, Velocity, Solara, Xeno, etc.)
 --   1. Voice Chat Choppy Audio / FMOD FFT Bomb (`SpectrumEnabled = false`)
 --   2. Unbounded `AKUI.conns`, `AKUI.threads`, & nil-parented Zombie Reaper (5s GC)
 --   3. Periodic 200-400ms (`110 -> 0 FPS`) `nxSave` Disk-Flush Stalls (90s sync)
@@ -725,9 +726,227 @@ local function registerPreBootWrappers()
     end
 end
 
+local LOW_UNC_EXEC_PATTERNS = {
+    "madium", "xeno", "solara", "velocity", "real", "jjsploit",
+    "nezur", "cryptic", "zorara", "argon", "atlantis", "celery", "luna",
+}
+
+local function needsExecutorCompat(targetEnv)
+    local e = type(targetEnv) == "table" and targetEnv or genv
+    if rawget(e, "AK_FORCE_EXEC_COMPAT") == true then
+        return true
+    end
+
+    local execName = ""
+    local idFn = e.identifyexecutor or (targetEnv == nil and identifyexecutor) or e.getexecutorname or (targetEnv == nil and getexecutorname)
+    if type(idFn) == "function" then
+        local ok, n = pcall(idFn)
+        if ok and n ~= nil then
+            execName = tostring(n):lower():gsub("%s+", "")
+        end
+    end
+    for i = 1, #LOW_UNC_EXEC_PATTERNS do
+        if execName:find(LOW_UNC_EXEC_PATTERNS[i], 1, true) ~= nil then
+            return true
+        end
+    end
+
+    local cr = e.cloneref or (targetEnv == nil and cloneref)
+    if type(cr) ~= "function" then
+        return true
+    end
+    local dmProbe = rawget(e, "game") or game
+    local okCr, clonedDm = pcall(cr, dmProbe)
+    if not okCr or clonedDm == nil then
+        return true
+    end
+
+    local cc = e.checkcaller or (targetEnv == nil and checkcaller)
+    if type(cc) ~= "function" then
+        return true
+    end
+
+    local ncc = e.newcclosure or (targetEnv == nil and newcclosure)
+    local isc = e.iscclosure or (targetEnv == nil and iscclosure)
+    local isl = e.islclosure or (targetEnv == nil and islclosure)
+    if type(ncc) ~= "function" or type(isc) ~= "function" then
+        return true
+    end
+    local okWrap, probeC = pcall(ncc, function(v) return v end)
+    if not okWrap or type(probeC) ~= "function" then
+        return true
+    end
+    local okCall, probeVal = pcall(probeC, 1337)
+    if not okCall or probeVal ~= 1337 then
+        return true
+    end
+    local okIsc1, isC1 = pcall(isc, probeC)
+    local okIsc2, isC2 = pcall(isc, function() end)
+    if not okIsc1 or isC1 ~= true or not okIsc2 or isC2 ~= false then
+        return true
+    end
+    if type(isl) == "function" then
+        local okIsl, isL1 = pcall(isl, probeC)
+        if not okIsl or isL1 ~= false then
+            return true
+        end
+    end
+
+    local dbg = type(e.debug) == "table" and e.debug or debug
+    if type(dbg) == "table" and type(dbg.getconstant) == "function" then
+        local okGc, gcVal = pcall(dbg.getconstant, function() return 98765 end, 1)
+        if okGc and gcVal == "print" then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function applyExecutorCompat(targetEnv, loaderSrc)
+    local e = type(targetEnv) == "table" and targetEnv or genv
+
+    -- Always clear any stuck 45s AK retry debounce from a failed prior attempt
+    pcall(function()
+        e._RbxUIPlusLoadingDM = nil
+        e._RbxUIPlusLoadingStart = nil
+    end)
+
+    if not needsExecutorCompat(e) then
+        return loaderSrc
+    end
+
+    local fakeCSet = rawget(e, "_AKCompatCClosures")
+    if type(fakeCSet) ~= "table" then
+        fakeCSet = setmetatable({}, { __mode = "k" })
+        pcall(rawset, e, "_AKCompatCClosures", fakeCSet)
+    end
+
+    local rawNcc = e.newcclosure or (targetEnv == nil and newcclosure)
+    local nativeNccWorks = false
+    if type(rawNcc) == "function" and not fakeCSet[rawNcc] then
+        local okW, wFn = pcall(rawNcc, function(a, b) return a, b end)
+        if okW and type(wFn) == "function" then
+            local okR, r1, r2 = pcall(wFn, 11, 22)
+            nativeNccWorks = (okR and r1 == 11 and r2 == 22)
+        end
+    end
+
+    local function wrapAsCClosure(fn)
+        if type(fn) ~= "function" then
+            return fn
+        end
+        if fakeCSet[fn] then
+            return fn
+        end
+        if nativeNccWorks then
+            local okW, w = pcall(rawNcc, fn)
+            if okW and type(w) == "function" then
+                fakeCSet[w] = true
+                return w
+            end
+        end
+        local w = function(...)
+            return fn(...)
+        end
+        fakeCSet[w] = true
+        return w
+    end
+
+    local rawIsc = e.iscclosure or (targetEnv == nil and iscclosure)
+    local dbg = type(e.debug) == "table" and e.debug or debug
+    local rawDbgInfo = type(dbg) == "table" and dbg.info or nil
+
+    local compatNcc = wrapAsCClosure(function(fn)
+        return wrapAsCClosure(fn)
+    end)
+
+    local compatIsc = wrapAsCClosure(function(fn)
+        if type(fn) ~= "function" then
+            return false
+        end
+        if fakeCSet[fn] then
+            return true
+        end
+        if type(rawIsc) == "function" and not fakeCSet[rawIsc] then
+            local ok, res = pcall(rawIsc, fn)
+            if ok and type(res) == "boolean" then
+                return res
+            end
+        end
+        if type(rawDbgInfo) == "function" then
+            local ok, src = pcall(rawDbgInfo, fn, "s")
+            if ok and type(src) == "string" then
+                return src == "[C]"
+            end
+        end
+        return false
+    end)
+
+    local compatIsl = wrapAsCClosure(function(fn)
+        if type(fn) ~= "function" then
+            return false
+        end
+        return not compatIsc(fn)
+    end)
+
+    local rawCr = e.cloneref or (targetEnv == nil and cloneref)
+    local compatCr = wrapAsCClosure(function(inst)
+        if inst == nil then
+            return nil
+        end
+        if type(rawCr) == "function" and not fakeCSet[rawCr] then
+            local ok, cloned = pcall(rawCr, inst)
+            if ok and cloned ~= nil and (typeof(inst) ~= "Instance" or typeof(cloned) == "Instance") then
+                return cloned
+            end
+        end
+        return inst
+    end)
+
+    e.newcclosure = compatNcc
+    e.iscclosure = compatIsc
+    e.islclosure = compatIsl
+    e.cloneref = compatCr
+    e.clonereference = compatCr
+
+    if type(e.checkcaller) ~= "function" then
+        e.checkcaller = wrapAsCClosure(function()
+            return true
+        end)
+    end
+
+    local rawHui = e.gethui or (targetEnv == nil and gethui)
+    if type(rawHui) == "function" and not fakeCSet[rawHui] then
+        e.gethui = wrapAsCClosure(function()
+            local ok, h = pcall(rawHui)
+            if ok and typeof(h) == "Instance" then
+                return h
+            end
+            return CoreGui
+        end)
+    end
+
+    stats.execCompatApplied = true
+
+    if type(loaderSrc) == "string" then
+        loaderSrc = loaderSrc:gsub('aV:find%("xeno",1,true%)~=nil', "true")
+    end
+    return loaderSrc
+end
+
 local function refreshKeyAndBootUpstream()
     if type(genv.AKUI) == "table" or genv.AK_ADMIN_EXECUTED == game then
         return
+    end
+    local useCompat = needsExecutorCompat(genv)
+    if useCompat then
+        applyExecutorCompat(genv, nil)
+    else
+        pcall(function()
+            genv._RbxUIPlusLoadingDM = nil
+            genv._RbxUIPlusLoadingStart = nil
+        end)
     end
     pcall(function()
         if type(writefile) == "function" then
@@ -769,6 +988,9 @@ local function refreshKeyAndBootUpstream()
         end
     end)
     local loaderSrc = game:HttpGet("https://absent.wtf/AKADMIN.lua")
+    if useCompat then
+        loaderSrc = applyExecutorCompat(genv, loaderSrc)
+    end
     local loaderFn = loadstring(loaderSrc)
     if type(loaderFn) == "function" then
         task.spawn(loaderFn)
@@ -809,7 +1031,7 @@ end
 
 local api
 api = {
-    version = "2.2.0",
+    version = "2.3.0",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
@@ -862,6 +1084,8 @@ api = {
     _stripGlass = stripGlass,
     _trackEntity = trackEntity,
     _countLiveConns = countLiveConns,
+    _needsExecutorCompat = needsExecutorCompat,
+    _applyExecutorCompat = applyExecutorCompat,
 }
 
 if isUnitOnly then
