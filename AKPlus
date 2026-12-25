@@ -1577,13 +1577,44 @@ local installAiEnhancer, teardownAiEnhancer, recordAiConsoleError = (function()
             end
         end)
 
+        local wishWords, seenWord = {}, {}
+        do
+            local stopWords = { ["the"] = true, ["and"] = true, ["for"] = true, ["near"] = true, ["with"] = true, ["from"] = true, ["that"] = true, ["this"] = true, ["all"] = true }
+            local function addWishStem(word)
+                if #word >= 3 and not stopWords[word] and not seenWord[word] then
+                    seenWord[word] = true
+                    wishWords[#wishWords + 1] = word
+                end
+            end
+            for w in tostring(wishText or ""):lower():gmatch("[%a%d]+") do
+                addWishStem(w)
+                if #w >= 5 and w:sub(-3) == "ies" then
+                    addWishStem(w:sub(1, -4) .. "y")
+                elseif #w >= 5 and w:sub(-2) == "es" then
+                    addWishStem(w:sub(1, -3))
+                end
+                if #w >= 4 and w:sub(-1) == "s" then
+                    addWishStem(w:sub(1, -2))
+                end
+            end
+        end
+        local function matchesWish(text)
+            if #wishWords == 0 or type(text) ~= "string" then return false end
+            local low = text:lower()
+            for i = 1, #wishWords do
+                if low:find(wishWords[i], 1, true) then return true end
+            end
+            return false
+        end
+
         -- 4. Workspace Top-Level Containers & Nearby Prompts / ClickDetectors / NPCs
         pcall(function()
-            local folders = {}
+            local matchedFolders, otherFolders = {}, {}
             local wsKids = Workspace:GetChildren()
             for i = 1, #wsKids do
                 local ch = wsKids[i]
-                if not charSet[ch] and ch.ClassName ~= "Camera" and ch.ClassName ~= "Terrain" and #folders < 18 then
+                if not charSet[ch] and ch.ClassName ~= "Camera" and ch.ClassName ~= "Terrain" then
+                    local entry = nil
                     local okC, sub = pcall(ch.GetChildren, ch)
                     if okC and type(sub) == "table" and #sub > 0 then
                         local sample, seen = {}, {}
@@ -1594,61 +1625,137 @@ local installAiEnhancer, teardownAiEnhancer, recordAiConsoleError = (function()
                                 sample[#sample + 1] = sn
                             end
                         end
-                        folders[#folders + 1] = string.format("workspace.%s (%d: %s)", scrubPlayerIdentifiers(ch.Name), #sub, table.concat(sample, ", "))
+                        entry = string.format("workspace.%s (%d: %s)", scrubPlayerIdentifiers(ch.Name), #sub, table.concat(sample, ", "))
                     elseif ch:IsA("Folder") or ch:IsA("Model") then
-                        folders[#folders + 1] = "workspace." .. scrubPlayerIdentifiers(ch.Name) .. " (" .. ch.ClassName .. ")"
+                        entry = "workspace." .. scrubPlayerIdentifiers(ch.Name) .. " (" .. ch.ClassName .. ")"
+                    end
+                    if entry then
+                        if matchesWish(entry) and #matchedFolders < 18 then
+                            matchedFolders[#matchedFolders + 1] = entry
+                        elseif #otherFolders < 18 then
+                            otherFolders[#otherFolders + 1] = entry
+                        end
                     end
                 end
+            end
+            local folders = {}
+            for i = 1, #matchedFolders do folders[#folders + 1] = matchedFolders[i] end
+            for i = 1, #otherFolders do
+                if #folders >= 18 then break end
+                folders[#folders + 1] = otherFolders[i]
             end
             if #folders > 0 then
                 lines[#lines + 1] = "## Workspace layout\n- " .. table.concat(folders, "\n- ")
             end
 
-            local interactables = {}
+            local intCands = {}
             local npcs = {}
-            local wsQueue = Workspace:GetChildren()
-            local qHead = 1
-            while qHead <= #wsQueue and qHead <= 8000 and (#interactables < 12 or #npcs < 10) do
-                local d = wsQueue[qHead]
-                qHead = qHead + 1
-                local cls = d.ClassName
-                if cls ~= "Terrain" and cls ~= "Camera" then
-                    if cls == "ProximityPrompt" then
-                        if #interactables < 12 then
-                            local par = d.Parent
-                            local distStr = ""
-                            if myPos and par then
-                                local okP, pp = pcall(function()
-                                    return (par:IsA("BasePart") and par.Position) or (par:IsA("Model") and par:GetPivot().Position) or nil
-                                end)
-                                if okP and pp then distStr = string.format(", %.0f studs", (pp - myPos).Magnitude) end
-                            end
-                            interactables[#interactables + 1] = string.format(
-                                "ProximityPrompt %s (action=%q, object=%q, maxDist=%.0f%s)",
-                                safePath(d), scrubPlayerIdentifiers(tostring(d.ActionText or "")), scrubPlayerIdentifiers(tostring(d.ObjectText or "")), tonumber(d.MaxActivationDistance) or 10, distStr
-                            )
-                        end
-                    elseif cls == "ClickDetector" then
-                        if #interactables < 12 then
-                            interactables[#interactables + 1] = string.format("ClickDetector %s (maxDist=%.0f)", safePath(d), tonumber(d.MaxActivationDistance) or 32)
-                        end
-                    elseif cls == "Humanoid" and d.Parent and not charSet[d.Parent] then
-                        if #npcs < 10 then
-                            npcs[#npcs + 1] = string.format("%s (HP %.0f/%.0f)", safePath(d.Parent), d.Health, d.MaxHealth)
+            local function recordInteractable(d, cls)
+                if cls == "ProximityPrompt" then
+                    local par = d.Parent
+                    local distNum = 999999
+                    local distStr = ""
+                    if myPos and par then
+                        local okP, pp = pcall(function()
+                            return (par:IsA("BasePart") and par.Position) or (par:IsA("Model") and par:GetPivot().Position) or nil
+                        end)
+                        if okP and pp then
+                            distNum = (pp - myPos).Magnitude
+                            distStr = string.format(", %.0f studs", distNum)
                         end
                     end
-                    if #wsQueue < 8000 then
-                        local okK, kids = pcall(d.GetChildren, d)
-                        if okK and type(kids) == "table" then
-                            for k = 1, #kids do
-                                wsQueue[#wsQueue + 1] = kids[k]
-                                if #wsQueue >= 8000 then break end
+                    local actTxt = scrubPlayerIdentifiers(tostring(d.ActionText or ""))
+                    local objTxt = scrubPlayerIdentifiers(tostring(d.ObjectText or ""))
+                    local pth = safePath(d)
+                    local hit = matchesWish(objTxt) or matchesWish(actTxt) or matchesWish(pth)
+                    if hit or distNum <= 250 or #intCands < 200 then
+                        local txt = string.format(
+                            "ProximityPrompt %s (action=%q, object=%q, maxDist=%.0f%s)",
+                            pth, actTxt, objTxt, tonumber(d.MaxActivationDistance) or 10, distStr
+                        )
+                        intCands[#intCands + 1] = { txt = txt, hit = hit, dist = distNum, idx = #intCands + 1 }
+                    end
+                elseif cls == "ClickDetector" then
+                    local par = d.Parent
+                    local distNum = 999999
+                    if myPos and par then
+                        local okP, pp = pcall(function()
+                            return (par:IsA("BasePart") and par.Position) or (par:IsA("Model") and par:GetPivot().Position) or nil
+                        end)
+                        if okP and pp then distNum = (pp - myPos).Magnitude end
+                    end
+                    local pth = safePath(d)
+                    local hit = matchesWish(pth)
+                    if hit or distNum <= 250 or #intCands < 200 then
+                        local txt = string.format("ClickDetector %s (maxDist=%.0f)", pth, tonumber(d.MaxActivationDistance) or 32)
+                        intCands[#intCands + 1] = { txt = txt, hit = hit, dist = distNum, idx = #intCands + 1 }
+                    end
+                elseif cls == "Humanoid" and d.Parent and not charSet[d.Parent] then
+                    if #npcs < 10 then
+                        npcs[#npcs + 1] = string.format("%s (HP %.0f/%.0f)", safePath(d.Parent), d.Health, d.MaxHealth)
+                    end
+                end
+            end
+
+            local usedNativeQuery = false
+            if type(Workspace.QueryDescendants) == "function" then
+                local okPP, pps = pcall(Workspace.QueryDescendants, Workspace, "ProximityPrompt")
+                local okCD, cds = pcall(Workspace.QueryDescendants, Workspace, "ClickDetector")
+                local okHM, hms = pcall(Workspace.QueryDescendants, Workspace, "Humanoid")
+                if okPP and type(pps) == "table" then
+                    usedNativeQuery = true
+                    for i = 1, math.min(#pps, 1500) do recordInteractable(pps[i], "ProximityPrompt") end
+                end
+                if okCD and type(cds) == "table" then
+                    usedNativeQuery = true
+                    for i = 1, math.min(#cds, 1500) do recordInteractable(cds[i], "ClickDetector") end
+                end
+                if okHM and type(hms) == "table" then
+                    usedNativeQuery = true
+                    for i = 1, math.min(#hms, 200) do
+                        recordInteractable(hms[i], "Humanoid")
+                        if #npcs >= 10 then break end
+                    end
+                end
+            end
+
+            if not usedNativeQuery then
+                local wsQueue = {}
+                for i = 1, #wsKids do
+                    if matchesWish(wsKids[i].Name) then wsQueue[#wsQueue + 1] = wsKids[i] end
+                end
+                for i = 1, #wsKids do
+                    if not matchesWish(wsKids[i].Name) then wsQueue[#wsQueue + 1] = wsKids[i] end
+                end
+                local qHead = 1
+                while qHead <= #wsQueue and qHead <= 8000 do
+                    local d = wsQueue[qHead]
+                    qHead = qHead + 1
+                    local cls = d.ClassName
+                    if cls ~= "Terrain" and cls ~= "Camera" then
+                        recordInteractable(d, cls)
+                        if #wsQueue < 8000 then
+                            local okK, kids = pcall(d.GetChildren, d)
+                            if okK and type(kids) == "table" then
+                                for k = 1, math.min(#kids, 200) do
+                                    wsQueue[#wsQueue + 1] = kids[k]
+                                    if #wsQueue >= 8000 then break end
+                                end
                             end
                         end
                     end
                 end
             end
-            if #interactables > 0 then
+            if #intCands > 0 then
+                table.sort(intCands, function(a, b)
+                    if a.hit ~= b.hit then return a.hit end
+                    if a.dist ~= b.dist then return a.dist < b.dist end
+                    return a.idx < b.idx
+                end)
+                local interactables = {}
+                for i = 1, math.min(#intCands, 14) do
+                    interactables[i] = intCands[i].txt
+                end
                 lines[#lines + 1] = "## Interactables\n- " .. table.concat(interactables, "\n- ")
             end
             if #npcs > 0 then
@@ -1660,10 +1767,6 @@ local installAiEnhancer, teardownAiEnhancer, recordAiConsoleError = (function()
         pcall(function()
             local rs = origRawGame:GetService("ReplicatedStorage")
             if rs then
-                local wishWords = {}
-                for w in tostring(wishText or ""):lower():gmatch("[%a%d]+") do
-                    if #w >= 3 then wishWords[#wishWords + 1] = w end
-                end
                 local matched, other = {}, {}
                 local rsQueue = rs:GetChildren()
                 local qHead = 1
@@ -1673,12 +1776,7 @@ local installAiEnhancer, teardownAiEnhancer, recordAiConsoleError = (function()
                     local cls = d.ClassName
                     if cls == "RemoteEvent" or cls == "RemoteFunction" or cls == "UnreliableRemoteEvent" then
                         local entry = safePath(d) .. " (" .. cls .. ")"
-                        local low = entry:lower()
-                        local hit = false
-                        for j = 1, #wishWords do
-                            if low:find(wishWords[j], 1, true) then hit = true; break end
-                        end
-                        if hit and #matched < 25 then
+                        if matchesWish(entry) and #matched < 25 then
                             matched[#matched + 1] = entry
                         elseif #other < 25 then
                             other[#other + 1] = entry
@@ -1706,8 +1804,8 @@ local installAiEnhancer, teardownAiEnhancer, recordAiConsoleError = (function()
         end)
 
         local out = table.concat(lines, "\n")
-        if #out > 5500 then
-            out = out:sub(1, 5500)
+        if #out > 6500 then
+            out = out:sub(1, 6500)
         end
         return out
     end
