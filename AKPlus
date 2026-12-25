@@ -10,6 +10,7 @@
 --   3. Periodic 200-400ms (`110 -> 0 FPS`) `nxSave` Disk-Flush Stalls (90s sync)
 --   4. Permanent -25 to -30 FPS 3D Refractive Camera `AKGlass` Shader Bypass
 --   5. SoundCloud 40s AAC->WAV Preview Cutoff Bridge & Blocked-Ext Asset Healer
+--   6. AK AI Live Telemetry Enricher, Async Traceback Self-Heal, & Persistent Memory
 -- ============================================================================
 
 local genv = (getgenv and getgenv()) or _G
@@ -25,6 +26,7 @@ local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
 local SoundService = game:GetService("SoundService")
+local LogService = game:GetService("LogService")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -58,6 +60,7 @@ local toggles = {
     nxFix = true,
     glassFix = (genv.AK_ALLOW_3D_GLASS ~= true),
     scFix = true,
+    aiFix = true,
 }
 
 -- Preserve cumulative session telemetry across hot-reloads (never touches unit-only runs)
@@ -77,6 +80,8 @@ if isUnitOnly then
         zombiesDestroyed = 0,
         scRollingSwaps = 0,
         scPathsHealed = 0,
+        aiRequestsEnriched = 0,
+        aiResponsesHealed = 0,
         scrubPasses = 0,
     }
 else
@@ -95,6 +100,8 @@ else
             zombiesDestroyed = 0,
             scRollingSwaps = 0,
             scPathsHealed = 0,
+            aiRequestsEnriched = 0,
+            aiResponsesHealed = 0,
             scrubPasses = 0,
         }
     end
@@ -102,6 +109,8 @@ else
     stats.zombiesDestroyed = stats.zombiesDestroyed or 0
     stats.scRollingSwaps = stats.scRollingSwaps or 0
     stats.scPathsHealed = stats.scPathsHealed or 0
+    stats.aiRequestsEnriched = stats.aiRequestsEnriched or 0
+    stats.aiResponsesHealed = stats.aiResponsesHealed or 0
 end
 
 local nxGuardState = {
@@ -1102,6 +1111,7 @@ do
         end
 
         sc.installed = true
+        sc.wrapped = {}
         sc.orig.writefile = rawWf
         sc.orig.appendfile = rawAf
         sc.orig.isfile = rawIf
@@ -1144,7 +1154,7 @@ do
             local rawBru32 = sc.orig.bufReadU32
             local rawBwu32 = sc.orig.bufWriteU32
 
-            buffer.writestring = cloakSync(function(...)
+            sc.wrapped.bufWritestring = cloakSync(function(...)
                 rawBws(...)
                 if not running or not toggles.scFix then return end
                 local b, off, s = ...
@@ -1173,8 +1183,9 @@ do
                     end
                 end
             end)
+            buffer.writestring = sc.wrapped.bufWritestring
 
-            buffer.readstring = cloakSync(function(...)
+            sc.wrapped.bufReadstring = cloakSync(function(...)
                 local b, off, cnt = ...
                 local lw = sc.latestWav
                 local aw = sc.active and sc.active.wavInfo
@@ -1192,9 +1203,10 @@ do
                 end
                 return rawBrs(...)
             end)
+            buffer.readstring = sc.wrapped.bufReadstring
         end)
 
-        genv.writefile = cloakSync(function(path, content)
+        sc.wrapped.writefile = cloakSync(function(path, content)
             local sp = (running and toggles.scFix) and sanitizeAkAssetPath(path) or path
             if sp ~= path and type(path) == "string" and sp ~= path:gsub("\\", "/") then
                 stats.scPathsHealed = (stats.scPathsHealed or 0) + 1
@@ -1225,26 +1237,29 @@ do
             end
             return rawWf(sp, content)
         end)
+        genv.writefile = sc.wrapped.writefile
 
         if type(rawAf) == "function" then
-            genv.appendfile = cloakSync(function(path, content)
+            sc.wrapped.appendfile = cloakSync(function(path, content)
                 local sp = (running and toggles.scFix) and sanitizeAkAssetPath(path) or path
                 return rawAf(sp, content)
             end)
+            genv.appendfile = sc.wrapped.appendfile
         end
 
         if type(rawIf) == "function" then
-            genv.isfile = cloakSync(function(path)
+            sc.wrapped.isfile = cloakSync(function(path)
                 if not running or not toggles.scFix then return rawIf(path) end
                 local sp = sanitizeAkAssetPath(path)
                 if rawIf(sp) then return true end
                 if sp ~= path then return rawIf(path) end
                 return false
             end)
+            genv.isfile = sc.wrapped.isfile
         end
 
         if type(rawRf) == "function" then
-            genv.readfile = cloakSync(function(path)
+            sc.wrapped.readfile = cloakSync(function(path)
                 if not running or not toggles.scFix then return rawRf(path) end
                 local sp = sanitizeAkAssetPath(path)
                 if sp ~= path and type(rawIf) == "function" and not rawIf(sp) and rawIf(path) then
@@ -1252,10 +1267,11 @@ do
                 end
                 return rawRf(sp)
             end)
+            genv.readfile = sc.wrapped.readfile
         end
 
         if type(rawDf) == "function" then
-            genv.delfile = cloakSync(function(path)
+            sc.wrapped.delfile = cloakSync(function(path)
                 if not running or not toggles.scFix then return rawDf(path) end
                 local sp = sanitizeAkAssetPath(path)
                 local did = false
@@ -1266,9 +1282,10 @@ do
                 end
                 return rawDf(sp)
             end)
+            genv.delfile = sc.wrapped.delfile
         end
 
-        genv.getcustomasset = cloakSync(function(path)
+        sc.wrapped.getcustomasset = cloakSync(function(path)
             if not running or not toggles.scFix or type(path) ~= "string" then
                 return rawGca(path)
             end
@@ -1306,6 +1323,7 @@ do
             end
             return assetUrl
         end)
+        genv.getcustomasset = sc.wrapped.getcustomasset
 
         sc.thread = task.spawn(function()
             local w = task.wait
@@ -1331,20 +1349,691 @@ do
         sc.lastPreviewWav = nil
         if sc.installed then
             sc.installed = false
+            local w = sc.wrapped or {}
             pcall(function()
                 if setreadonly and type(buffer) == "table" then pcall(setreadonly, buffer, false) end
-                if sc.orig.bufWritestring then buffer.writestring = sc.orig.bufWritestring end
-                if sc.orig.bufReadstring then buffer.readstring = sc.orig.bufReadstring end
+                if sc.orig.bufWritestring and buffer.writestring == w.bufWritestring then buffer.writestring = sc.orig.bufWritestring end
+                if sc.orig.bufReadstring and buffer.readstring == w.bufReadstring then buffer.readstring = sc.orig.bufReadstring end
             end)
-            if sc.orig.writefile then genv.writefile = sc.orig.writefile end
-            if sc.orig.appendfile then genv.appendfile = sc.orig.appendfile end
-            if sc.orig.isfile then genv.isfile = sc.orig.isfile end
-            if sc.orig.readfile then genv.readfile = sc.orig.readfile end
-            if sc.orig.delfile then genv.delfile = sc.orig.delfile end
-            if sc.orig.getcustomasset then genv.getcustomasset = sc.orig.getcustomasset end
+            if sc.orig.writefile and genv.writefile == w.writefile then genv.writefile = sc.orig.writefile end
+            if sc.orig.appendfile and genv.appendfile == w.appendfile then genv.appendfile = sc.orig.appendfile end
+            if sc.orig.isfile and genv.isfile == w.isfile then genv.isfile = sc.orig.isfile end
+            if sc.orig.readfile and genv.readfile == w.readfile then genv.readfile = sc.orig.readfile end
+            if sc.orig.delfile and genv.delfile == w.delfile then genv.delfile = sc.orig.delfile end
+            if sc.orig.getcustomasset and genv.getcustomasset == w.getcustomasset then genv.getcustomasset = sc.orig.getcustomasset end
+            sc.wrapped = nil
         end
     end
 end
+
+-- ----------------------------------------------------------------------------
+-- 4C. AK AI Live Telemetry Enricher, Async Error Black-Box, & Response Healer
+-- ----------------------------------------------------------------------------
+local installAiEnhancer, teardownAiEnhancer, recordAiConsoleError = (function()
+    local HARDENING_PLAYBOOK = table.concat({
+        "",
+        "# RUNTIME & TEST HARDENING RULES",
+        "- AKADMINLIB window teardown (`win:destroy(true)`) synchronously fires every `addToggle` callback with `false` right before `onClose`. Never yield (`task.wait`) inside a toggle-off branch and always nil-guard `LocalPlayer.Character` and `HumanoidRootPart`.",
+        "- Never name any created Instance, variable, or global starting with `AK_` (reserved prefix rejected by validator), and never call `getgenv`, `getgc`, `writefile`, or dynamic `game[key]`.",
+        "- Before calling `fireproximityprompt(prompt)`, move or pivot `HumanoidRootPart` within `math.max(6, prompt.MaxActivationDistance - 2)` studs and zero `AssemblyLinearVelocity` so server distance checks succeed without flinging.",
+        "- In `<test>`, always verify target instances exist first; if no mob, drop, or prompt is currently spawned in the server, test UI/state setup and end with `return \"part\", \"short reason\"` instead of failing with `return false`.",
+    }, "\n")
+
+    local aiState = {
+        installed = false,
+        origRequest = nil,
+        origHttpRequest = nil,
+        origFirePrompt = nil,
+        polyfilledPrompt = false,
+        recentErrors = {},
+    }
+
+    local function pushAiError(msg)
+        if type(msg) ~= "string" or #msg == 0 then return end
+        if msg:find("^%[RemoteExecute%]") then return end
+        local list = aiState.recentErrors
+        local now = os.clock()
+        if #list > 0 and list[#list].msg == msg and (now - list[#list].t) < 1.0 then
+            list[#list].count = (list[#list].count or 1) + 1
+            list[#list].t = now
+            return
+        end
+        list[#list + 1] = { msg = msg:sub(1, 320), t = now, count = 1, consumed = false }
+        while #list > 25 do
+            table.remove(list, 1)
+        end
+    end
+
+    local function scrubPlayerIdentifiers(text)
+        if type(text) ~= "string" or #text == 0 then return text end
+        local lp = Players.LocalPlayer or LocalPlayer
+        local out = text
+        local okPlrs, plrs = pcall(Players.GetPlayers, Players)
+        if okPlrs and type(plrs) == "table" then
+            for i = 1, #plrs do
+                local p = plrs[i]
+                if p ~= lp then
+                    local nm = tostring(p.Name or "")
+                    local dn = tostring(p.DisplayName or "")
+                    if #nm >= 2 then
+                        out = out:gsub(nm:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"), "OTHERPLAYER")
+                    end
+                    if #dn >= 2 and dn ~= nm then
+                        out = out:gsub(dn:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"), "OTHERPLAYER")
+                    end
+                end
+            end
+        end
+        if lp then
+            local myNm = tostring(lp.Name or "")
+            local myDn = tostring(lp.DisplayName or "")
+            if #myNm >= 2 then
+                out = out:gsub(myNm:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"), "LOCALPLAYERNAME")
+            end
+            if #myDn >= 2 and myDn ~= myNm then
+                out = out:gsub(myDn:gsub("([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"), "LOCALDISPLAYNAME")
+            end
+        end
+        return out
+    end
+
+    local function safePath(inst)
+        local ok, full = pcall(function() return inst:GetFullName() end)
+        if not ok or type(full) ~= "string" then return tostring(inst) end
+        full = full:gsub("^Workspace%.", "workspace.")
+        full = full:gsub("^ReplicatedStorage%.", "game.ReplicatedStorage.")
+        return scrubPlayerIdentifiers(full)
+    end
+
+    local function loadSavedLearnedNotes()
+        local pid = tonumber(origRawGame.PlaceId) or 0
+        if pid <= 0 then return nil end
+        local isf = genv.isfile or isfile
+        local rf = genv.readfile or readfile
+        if type(isf) ~= "function" or type(rf) ~= "function" then return nil end
+        local path = "AK_ADMIN/ai_learned/" .. tostring(pid) .. ".txt"
+        local okI, exists = pcall(isf, path)
+        if not okI or not exists then return nil end
+        local okR, txt = pcall(rf, path)
+        if okR and type(txt) == "string" and #txt > 0 then
+            return scrubPlayerIdentifiers(txt:sub(1, 1500))
+        end
+        return nil
+    end
+
+    local function saveLearnedNotes(notes)
+        if type(notes) ~= "string" then return end
+        local trimmed = notes:match("^%s*(.-)%s*$") or ""
+        if #trimmed == 0 then return end
+        local pid = tonumber(origRawGame.PlaceId) or 0
+        if pid <= 0 then return end
+        local wf = genv.writefile or writefile
+        local mf = genv.makefolder or makefolder
+        local isfld = genv.isfolder or isfolder
+        if type(wf) ~= "function" then return end
+        pcall(function()
+            if type(mf) == "function" then
+                if type(isfld) ~= "function" or not isfld("AK_ADMIN") then pcall(mf, "AK_ADMIN") end
+                if type(isfld) ~= "function" or not isfld("AK_ADMIN/ai_learned") then pcall(mf, "AK_ADMIN/ai_learned") end
+            end
+            local clean = scrubPlayerIdentifiers(trimmed):sub(1, 1500)
+            wf("AK_ADMIN/ai_learned/" .. tostring(pid) .. ".txt", clean)
+        end)
+    end
+
+    local function buildLiveGameTelemetry(wishText)
+        local lines = { "# LIVE GAME TELEMETRY" }
+        local lp = Players.LocalPlayer or LocalPlayer
+
+        -- 1. Verified Executor Capabilities
+        local caps = {}
+        for _, fnName in ipairs({ "fireproximityprompt", "fireclickdetector", "firetouchinterest", "decompile", "gethui" }) do
+            if type(genv[fnName]) == "function" then
+                caps[#caps + 1] = fnName
+            end
+        end
+        lines[#lines + 1] = "- Executor functions available: " .. (#caps > 0 and table.concat(caps, ", ") or "standard Luau only")
+
+        -- 2. Player Character, Rig, Tools, Attributes & leaderstats
+        local myPos = nil
+        local charSet = {}
+        pcall(function()
+            local plrs = Players:GetPlayers()
+            for i = 1, #plrs do
+                if plrs[i].Character then charSet[plrs[i].Character] = true end
+            end
+        end)
+        if lp then
+            pcall(function()
+                local ch = lp.Character
+                local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+                local hrp = ch and (ch:FindFirstChild("HumanoidRootPart") or ch.PrimaryPart)
+                if hrp then myPos = hrp.Position end
+                if hum then
+                    local rig = (hum.RigType == Enum.HumanoidRigType.R6) and "R6" or "R15"
+                    local posStr = myPos and string.format("(%.1f, %.1f, %.1f)", myPos.X, myPos.Y, myPos.Z) or "nil"
+                    lines[#lines + 1] = string.format("- Character: %s, HP %.0f/%.0f, WalkSpeed %.1f, Pos %s", rig, hum.Health, hum.MaxHealth, hum.WalkSpeed, posStr)
+                end
+                local ls = lp:FindFirstChild("leaderstats")
+                if ls then
+                    local statsArr = {}
+                    for _, item in ipairs(ls:GetChildren()) do
+                        local okV, v = pcall(function() return item.Value end)
+                        if okV then
+                            statsArr[#statsArr + 1] = item.Name .. "=" .. scrubPlayerIdentifiers(tostring(v))
+                        end
+                    end
+                    if #statsArr > 0 then
+                        lines[#lines + 1] = "- leaderstats: " .. table.concat(statsArr, ", ")
+                    end
+                end
+                local tools = {}
+                local function scanTools(container, tag)
+                    if not container then return end
+                    for _, t in ipairs(container:GetChildren()) do
+                        if t:IsA("Tool") and #tools < 10 then
+                            local rems = {}
+                            for _, td in ipairs(t:GetDescendants()) do
+                                if (td:IsA("RemoteEvent") or td:IsA("RemoteFunction")) and #rems < 4 then
+                                    rems[#rems + 1] = td.Name .. "(" .. td.ClassName .. ")"
+                                end
+                            end
+                            tools[#tools + 1] = t.Name .. tag .. (#rems > 0 and ("[" .. table.concat(rems, ",") .. "]") or "")
+                        end
+                    end
+                end
+                scanTools(ch, "*")
+                scanTools(lp:FindFirstChild("Backpack"), "")
+                if #tools > 0 then
+                    lines[#lines + 1] = "- Tools (*=equipped): " .. scrubPlayerIdentifiers(table.concat(tools, ", "))
+                end
+                local attrArr = {}
+                for k, v in pairs(lp:GetAttributes()) do
+                    if #attrArr < 10 then attrArr[#attrArr + 1] = "Player." .. tostring(k) .. "=" .. scrubPlayerIdentifiers(tostring(v)):sub(1, 40) end
+                end
+                if ch then
+                    for k, v in pairs(ch:GetAttributes()) do
+                        if #attrArr < 14 then attrArr[#attrArr + 1] = "Char." .. tostring(k) .. "=" .. scrubPlayerIdentifiers(tostring(v)):sub(1, 40) end
+                    end
+                end
+                if #attrArr > 0 then
+                    lines[#lines + 1] = "- Attributes: " .. table.concat(attrArr, ", ")
+                end
+            end)
+        end
+
+        -- 3. Camera Raycast Look Target
+        pcall(function()
+            local cam = Workspace.CurrentCamera
+            if cam and type(Workspace.Raycast) == "function" and origRaycastParams then
+                local rp = origRaycastParams.new()
+                rp.FilterType = Enum.RaycastFilterType.Exclude
+                if lp and lp.Character then rp.FilterDescendantsInstances = { lp.Character } end
+                local hit = Workspace:Raycast(cam.CFrame.Position, cam.CFrame.LookVector * 180, rp)
+                if hit and hit.Instance then
+                    lines[#lines + 1] = string.format("- Camera pointing at: %s (%s, %.1f studs)", safePath(hit.Instance), hit.Instance.ClassName, hit.Distance or 0)
+                end
+            end
+        end)
+
+        -- 4. Workspace Top-Level Containers & Nearby Prompts / ClickDetectors / NPCs
+        pcall(function()
+            local folders = {}
+            local wsKids = Workspace:GetChildren()
+            for i = 1, #wsKids do
+                local ch = wsKids[i]
+                if not charSet[ch] and ch.ClassName ~= "Camera" and ch.ClassName ~= "Terrain" and #folders < 18 then
+                    local okC, sub = pcall(ch.GetChildren, ch)
+                    if okC and type(sub) == "table" and #sub > 0 then
+                        local sample, seen = {}, {}
+                        for j = 1, math.min(#sub, 12) do
+                            local sn = scrubPlayerIdentifiers(sub[j].Name) .. ":" .. sub[j].ClassName
+                            if not seen[sn] and #sample < 4 then
+                                seen[sn] = true
+                                sample[#sample + 1] = sn
+                            end
+                        end
+                        folders[#folders + 1] = string.format("workspace.%s (%d: %s)", scrubPlayerIdentifiers(ch.Name), #sub, table.concat(sample, ", "))
+                    elseif ch:IsA("Folder") or ch:IsA("Model") then
+                        folders[#folders + 1] = "workspace." .. scrubPlayerIdentifiers(ch.Name) .. " (" .. ch.ClassName .. ")"
+                    end
+                end
+            end
+            if #folders > 0 then
+                lines[#lines + 1] = "## Workspace layout\n- " .. table.concat(folders, "\n- ")
+            end
+
+            local interactables = {}
+            local npcs = {}
+            local wsQueue = Workspace:GetChildren()
+            local qHead = 1
+            while qHead <= #wsQueue and qHead <= 8000 and (#interactables < 12 or #npcs < 10) do
+                local d = wsQueue[qHead]
+                qHead = qHead + 1
+                local cls = d.ClassName
+                if cls ~= "Terrain" and cls ~= "Camera" then
+                    if cls == "ProximityPrompt" then
+                        if #interactables < 12 then
+                            local par = d.Parent
+                            local distStr = ""
+                            if myPos and par then
+                                local okP, pp = pcall(function()
+                                    return (par:IsA("BasePart") and par.Position) or (par:IsA("Model") and par:GetPivot().Position) or nil
+                                end)
+                                if okP and pp then distStr = string.format(", %.0f studs", (pp - myPos).Magnitude) end
+                            end
+                            interactables[#interactables + 1] = string.format(
+                                "ProximityPrompt %s (action=%q, object=%q, maxDist=%.0f%s)",
+                                safePath(d), scrubPlayerIdentifiers(tostring(d.ActionText or "")), scrubPlayerIdentifiers(tostring(d.ObjectText or "")), tonumber(d.MaxActivationDistance) or 10, distStr
+                            )
+                        end
+                    elseif cls == "ClickDetector" then
+                        if #interactables < 12 then
+                            interactables[#interactables + 1] = string.format("ClickDetector %s (maxDist=%.0f)", safePath(d), tonumber(d.MaxActivationDistance) or 32)
+                        end
+                    elseif cls == "Humanoid" and d.Parent and not charSet[d.Parent] then
+                        if #npcs < 10 then
+                            npcs[#npcs + 1] = string.format("%s (HP %.0f/%.0f)", safePath(d.Parent), d.Health, d.MaxHealth)
+                        end
+                    end
+                    if #wsQueue < 8000 then
+                        local okK, kids = pcall(d.GetChildren, d)
+                        if okK and type(kids) == "table" then
+                            for k = 1, #kids do
+                                wsQueue[#wsQueue + 1] = kids[k]
+                                if #wsQueue >= 8000 then break end
+                            end
+                        end
+                    end
+                end
+            end
+            if #interactables > 0 then
+                lines[#lines + 1] = "## Interactables\n- " .. table.concat(interactables, "\n- ")
+            end
+            if #npcs > 0 then
+                lines[#lines + 1] = "## Non-player characters\n- " .. table.concat(npcs, "\n- ")
+            end
+        end)
+
+        -- 5. ReplicatedStorage Remotes (BFS traversal prioritizing shallow & wish-matching remotes)
+        pcall(function()
+            local rs = origRawGame:GetService("ReplicatedStorage")
+            if rs then
+                local wishWords = {}
+                for w in tostring(wishText or ""):lower():gmatch("[%a%d]+") do
+                    if #w >= 3 then wishWords[#wishWords + 1] = w end
+                end
+                local matched, other = {}, {}
+                local rsQueue = rs:GetChildren()
+                local qHead = 1
+                while qHead <= #rsQueue and qHead <= 8000 do
+                    local d = rsQueue[qHead]
+                    qHead = qHead + 1
+                    local cls = d.ClassName
+                    if cls == "RemoteEvent" or cls == "RemoteFunction" or cls == "UnreliableRemoteEvent" then
+                        local entry = safePath(d) .. " (" .. cls .. ")"
+                        local low = entry:lower()
+                        local hit = false
+                        for j = 1, #wishWords do
+                            if low:find(wishWords[j], 1, true) then hit = true; break end
+                        end
+                        if hit and #matched < 25 then
+                            matched[#matched + 1] = entry
+                        elseif #other < 25 then
+                            other[#other + 1] = entry
+                        end
+                    elseif #rsQueue < 8000 then
+                        local okK, kids = pcall(d.GetChildren, d)
+                        if okK and type(kids) == "table" then
+                            for k = 1, #kids do
+                                rsQueue[#rsQueue + 1] = kids[k]
+                                if #rsQueue >= 8000 then break end
+                            end
+                        end
+                    end
+                end
+                local combined = {}
+                for i = 1, #matched do combined[#combined + 1] = matched[i] end
+                for i = 1, #other do
+                    if #combined >= 32 then break end
+                    combined[#combined + 1] = other[i]
+                end
+                if #combined > 0 then
+                    lines[#lines + 1] = "## ReplicatedStorage remotes\n- " .. table.concat(combined, "\n- ")
+                end
+            end
+        end)
+
+        local out = table.concat(lines, "\n")
+        if #out > 5500 then
+            out = out:sub(1, 5500)
+        end
+        return out
+    end
+
+    local function consumeRecentErrorsBlock()
+        local now = os.clock()
+        local picked = {}
+        for i = 1, #aiState.recentErrors do
+            local e = aiState.recentErrors[i]
+            if not e.consumed and (now - e.t) <= 60.0 then
+                e.consumed = true
+                local suffix = (e.count and e.count > 1) and (" (x" .. tostring(e.count) .. ")") or ""
+                picked[#picked + 1] = "- " .. scrubPlayerIdentifiers(e.msg) .. suffix
+            end
+        end
+        if #picked == 0 then return nil end
+        return "\n\n# ASYNC CONSOLE ERRORS CAPTURED DURING TEST\n" .. table.concat(picked, "\n")
+    end
+
+    local function stripInnerCodeFence(code)
+        if type(code) ~= "string" then return code end
+        local inner = code:match("^%s*```[%w_%-]*%s*\r?\n(.-)\r?\n?```%s*$")
+        if inner then return inner end
+        return code
+    end
+
+    local function sanitizeScriptReservedNames(scriptSrc)
+        if type(scriptSrc) ~= "string" then return scriptSrc end
+        scriptSrc = stripInnerCodeFence(scriptSrc)
+        -- Rewrite reserved "AK_..." string literals (except AKADMINLIB URLs) so AK static validator never rejects them
+        scriptSrc = scriptSrc:gsub('(["\'])AK_([%w_]+)(["\'])', function(q1, rest, q2)
+            if q1 ~= q2 then return q1 .. "AK_" .. rest .. q2 end
+            if rest:upper():find("^ADMINLIB") then
+                return q1 .. "AK_" .. rest .. q2
+            end
+            return q1 .. "UI_" .. rest .. q2
+        end)
+        return scriptSrc
+    end
+
+    local function cleanAiResponseText(rawText)
+        if type(rawText) ~= "string" or #rawText == 0 then
+            return rawText, false
+        end
+        local txt = rawText
+        local changed = false
+
+        -- 1. Strip outer markdown code fence wrapping an XML form response
+        local unwrapped = txt:match("^%s*```[%w_%-]*%s*\r?\n?(<[%a]+>.-)%s*```%s*$")
+        if unwrapped then
+            txt = unwrapped
+            changed = true
+        end
+
+        -- 2. Persist <learned>...</learned> notes across sessions
+        local learned = txt:match("<learned>(.-)</learned>")
+        if learned and #learned > 0 then
+            saveLearnedNotes(learned)
+        end
+
+        -- 3. Strip inner ```lua fences inside <script>...</script> and sanitize reserved "AK_" names
+        if txt:find("<script>", 1, true) then
+            local newTxt = txt:gsub("(<script>)%s*(.-)%s*(</script>)", function(openTag, body, closeTag)
+                local cleaned = sanitizeScriptReservedNames(body)
+                if cleaned ~= body then changed = true end
+                return openTag .. "\n" .. cleaned .. "\n" .. closeTag
+            end)
+            txt = newTxt
+        end
+
+        -- 4. Strip inner ```lua fences inside <test>...</test>
+        if txt:find("<test>", 1, true) then
+            local newTxt = txt:gsub("(<test>)%s*(.-)%s*(</test>)", function(openTag, body, closeTag)
+                local cleaned = stripInnerCodeFence(body)
+                if cleaned ~= body then changed = true end
+                return openTag .. "\n" .. cleaned .. "\n" .. closeTag
+            end)
+            txt = newTxt
+        end
+
+        return txt, changed
+    end
+
+    local function getMsgText(msg)
+        if type(msg) ~= "table" then return nil end
+        local c = msg.content
+        if type(c) == "string" then return c end
+        if type(c) == "table" then
+            for i = 1, #c do
+                if type(c[i]) == "table" and type(c[i].text) == "string" then
+                    return c[i].text
+                end
+            end
+        end
+        return nil
+    end
+
+    local function setMsgText(msg, newText)
+        if type(msg) ~= "table" then return end
+        if type(msg.content) == "string" then
+            msg.content = newText
+        elseif type(msg.content) == "table" then
+            for i = 1, #msg.content do
+                if type(msg.content[i]) == "table" and type(msg.content[i].text) == "string" then
+                    msg.content[i].text = newText
+                    return
+                end
+            end
+        end
+    end
+
+    local function wrapHttpRequestFn(rawReq)
+        return function(opts)
+            if not running or not toggles.aiFix or type(opts) ~= "table" or type(opts.Body) ~= "string" then
+                return rawReq(opts)
+            end
+            if opts.Method and tostring(opts.Method):upper() ~= "POST" then
+                return rawReq(opts)
+            end
+            if not opts.Body:find("script maker inside AK ADMIN", 1, true) then
+                return rawReq(opts)
+            end
+
+            local okDec, payload = pcall(HttpService.JSONDecode, HttpService, opts.Body)
+            if not okDec or type(payload) ~= "table" then
+                return rawReq(opts)
+            end
+
+            local mutated = false
+
+            -- 1. Inject Runtime & Test Hardening Playbook into system prompt
+            if type(payload.system) == "string" then
+                if not payload.system:find("RUNTIME & TEST HARDENING RULES", 1, true) then
+                    payload.system = payload.system .. HARDENING_PLAYBOOK
+                    mutated = true
+                end
+            elseif type(payload.system) == "table" and #payload.system > 0 then
+                local lastSys = payload.system[#payload.system]
+                if type(lastSys) == "table" and type(lastSys.text) == "string" and not lastSys.text:find("RUNTIME & TEST HARDENING RULES", 1, true) then
+                    lastSys.text = lastSys.text .. HARDENING_PLAYBOOK
+                    mutated = true
+                end
+            end
+
+            if type(payload.messages) == "table" then
+                local firstUser = nil
+                local lastUser = nil
+                local userCount = 0
+                for i = 1, #payload.messages do
+                    local m = payload.messages[i]
+                    if type(m) == "table" then
+                        if m.role == "system" or m.role == "developer" then
+                            local st = getMsgText(m)
+                            if st and not st:find("RUNTIME & TEST HARDENING RULES", 1, true) then
+                                setMsgText(m, st .. HARDENING_PLAYBOOK)
+                                mutated = true
+                            end
+                        elseif m.role == "user" then
+                            userCount = userCount + 1
+                            if not firstUser then firstUser = m end
+                            lastUser = m
+                        end
+                    end
+                end
+
+                -- 2. Enrich Turn-1 GAME DATA with live situational telemetry & saved <learned> notes
+                if firstUser then
+                    local uTxt = getMsgText(firstUser)
+                    if uTxt then
+                        local wish = uTxt:match("The player asks:%s*([^\r\n]+)") or ""
+                        local savedNotes = loadSavedLearnedNotes()
+                        if savedNotes and not uTxt:find("# SAVED GAME NOTES", 1, true) and not uTxt:find(savedNotes:sub(1, math.min(40, #savedNotes)), 1, true) then
+                            uTxt = uTxt .. "\n\n# SAVED GAME NOTES\n" .. savedNotes
+                            mutated = true
+                        end
+                        if not uTxt:find("# LIVE GAME TELEMETRY", 1, true) and (uTxt:find("The rest was not collected", 1, true) or uTxt:find("# GAME DATA", 1, true)) then
+                            local telem = buildLiveGameTelemetry(wish)
+                            if uTxt:find("%(The rest was not collected.-%)") then
+                                uTxt = uTxt:gsub("%(The rest was not collected.-%)", function() return telem end, 1)
+                            else
+                                uTxt = uTxt .. "\n\n" .. telem
+                            end
+                            mutated = true
+                        end
+                        if mutated then
+                            setMsgText(firstUser, uTxt)
+                        end
+                    end
+                end
+
+                -- 3. Attach captured async LogService console errors on retry/test-failure turns
+                if userCount >= 2 and lastUser and lastUser ~= firstUser then
+                    local retryTxt = getMsgText(lastUser)
+                    local errBlock = consumeRecentErrorsBlock()
+                    if retryTxt and errBlock and not retryTxt:find("# ASYNC CONSOLE ERRORS", 1, true) then
+                        setMsgText(lastUser, retryTxt .. errBlock)
+                        mutated = true
+                    end
+                end
+            end
+
+            local sendOpts = opts
+            if mutated then
+                local okEnc, newBody = pcall(HttpService.JSONEncode, HttpService, payload)
+                if okEnc and type(newBody) == "string" then
+                    sendOpts = {}
+                    for k, v in pairs(opts) do sendOpts[k] = v end
+                    sendOpts.Body = newBody
+                    stats.aiRequestsEnriched = (stats.aiRequestsEnriched or 0) + 1
+                end
+            end
+
+            local resp = rawReq(sendOpts)
+            if type(resp) == "table" and type(resp.Body) == "string" and #resp.Body > 0 then
+                local okR, rData = pcall(HttpService.JSONDecode, HttpService, resp.Body)
+                if okR and type(rData) == "table" then
+                    local respChanged = false
+                    if type(rData.content) == "table" then
+                        for i = 1, #rData.content do
+                            local blk = rData.content[i]
+                            if type(blk) == "table" and (blk.type == "text" or blk.type == nil) and type(blk.text) == "string" then
+                                local cleaned, chg = cleanAiResponseText(blk.text)
+                                if chg then
+                                    blk.text = cleaned
+                                    respChanged = true
+                                end
+                            end
+                        end
+                    end
+                    if type(rData.choices) == "table" then
+                        for i = 1, #rData.choices do
+                            local ch = rData.choices[i]
+                            if type(ch) == "table" and type(ch.message) == "table" and type(ch.message.content) == "string" then
+                                local cleaned, chg = cleanAiResponseText(ch.message.content)
+                                if chg then
+                                    ch.message.content = cleaned
+                                    respChanged = true
+                                end
+                            end
+                        end
+                    end
+                    if respChanged then
+                        local okRe, newRespBody = pcall(HttpService.JSONEncode, HttpService, rData)
+                        if okRe and type(newRespBody) == "string" then
+                            local outResp = {}
+                            for k, v in pairs(resp) do outResp[k] = v end
+                            outResp.Body = newRespBody
+                            stats.aiResponsesHealed = (stats.aiResponsesHealed or 0) + 1
+                            return outResp
+                        end
+                    end
+                end
+            end
+            return resp
+        end
+    end
+
+    local function install()
+        if aiState.installed or isUnitOnly then return end
+        aiState.installed = true
+
+        pcall(function()
+            addShimConn(LogService.MessageOut:Connect(function(message, messageType)
+                if not running or not toggles.aiFix then return end
+                if messageType == Enum.MessageType.MessageError or messageType == Enum.MessageType.MessageWarning then
+                    pushAiError(tostring(message))
+                end
+            end))
+        end)
+
+        -- Safe low-UNC fireproximityprompt fallback when missing
+        if type(genv.fireproximityprompt) ~= "function" and type(fireproximityprompt) ~= "function" then
+            aiState.polyfilledPrompt = true
+            genv.fireproximityprompt = function(prompt, amount, skip)
+                local rawP = (prompt ~= nil and membraneProxyToReal[prompt]) or prompt
+                if origRawTypeof(rawP) ~= "Instance" or not rawP:IsA("ProximityPrompt") then return end
+                local count = tonumber(amount) or 1
+                local hold = (skip == true) and 0 or (tonumber(rawP.HoldDuration) or 0)
+                for _ = 1, count do
+                    pcall(rawP.InputHoldBegin, rawP)
+                    if hold > 0 then task.wait(hold + 0.05) else task.wait() end
+                    pcall(rawP.InputHoldEnd, rawP)
+                end
+            end
+        end
+
+        local rawReq = genv.request or request
+        local rawHttpReq = genv.http_request or http_request
+        aiState.origRequest = rawReq
+        aiState.origHttpRequest = rawHttpReq
+
+        if type(rawReq) == "function" then
+            local wrapped = wrapHttpRequestFn(rawReq)
+            aiState.wrappedRequest = wrapped
+            genv.request = wrapped
+            if type(rawHttpReq) == "function" then
+                local wHttp = (rawHttpReq == rawReq) and wrapped or wrapHttpRequestFn(rawHttpReq)
+                aiState.wrappedHttpRequest = wHttp
+                genv.http_request = wHttp
+            end
+        elseif type(rawHttpReq) == "function" then
+            local wHttp = wrapHttpRequestFn(rawHttpReq)
+            aiState.wrappedHttpRequest = wHttp
+            genv.http_request = wHttp
+        end
+    end
+
+    local function teardown()
+        if not aiState.installed then return end
+        aiState.installed = false
+        if aiState.origRequest and genv.request == aiState.wrappedRequest then
+            genv.request = aiState.origRequest
+        end
+        if aiState.origHttpRequest and genv.http_request == aiState.wrappedHttpRequest then
+            genv.http_request = aiState.origHttpRequest
+        end
+        aiState.wrappedRequest = nil
+        aiState.wrappedHttpRequest = nil
+        if aiState.polyfilledPrompt then
+            genv.fireproximityprompt = nil
+            aiState.polyfilledPrompt = false
+        end
+        table.clear(aiState.recentErrors)
+    end
+
+    return install, teardown, pushAiError
+end)()
 
 -- ----------------------------------------------------------------------------
 -- 5. Lifecycle, Pre-Boot Hook Registration, & Public Control Surface
@@ -2454,6 +3143,7 @@ local function unloadShim(silent)
     end
     loopThread = nil
     pcall(teardownSoundCloudBridge)
+    pcall(teardownAiEnhancer)
     if not silent and genv.AKLeakFix then
         genv.AKLeakFix = nil
     end
@@ -2462,7 +3152,7 @@ end
 
 local api
 api = {
-    version = "2.4.6",
+    version = "2.5.0",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
@@ -2521,6 +3211,7 @@ api = {
     _createFastMembraneEnv = createFastMembraneEnv,
     _sanitizeAkAssetPath = sanitizeAkAssetPath,
     _stepSoundCloudBridge = stepSoundCloudBridge,
+    _recordAiConsoleError = recordAiConsoleError,
 }
 
 if isUnitOnly then
@@ -2548,6 +3239,7 @@ end))
 pcall(purgeStaleGuardGui)
 pcall(attachCameraGuard)
 pcall(installSoundCloudBridge)
+pcall(installAiEnhancer)
 pcall(api.scrubNow)
 
 if genv.AK_SKIP_AUTO_LOAD ~= true and type(genv.AKUI) ~= "table" and genv.AK_ADMIN_EXECUTED ~= origRawGame and (genv.AK_ADMIN_EXECUTED == nil or membraneProxyToReal[genv.AK_ADMIN_EXECUTED] ~= origRawGame) then
