@@ -9,6 +9,7 @@
 --   2. Unbounded `AKUI.conns`, `AKUI.threads`, & nil-parented Zombie Reaper (5s GC)
 --   3. Periodic 200-400ms (`110 -> 0 FPS`) `nxSave` Disk-Flush Stalls (90s sync)
 --   4. Permanent -25 to -30 FPS 3D Refractive Camera `AKGlass` Shader Bypass
+--   5. SoundCloud 40s AAC->WAV Preview Cutoff Bridge & Blocked-Ext Asset Healer
 -- ============================================================================
 
 local genv = (getgenv and getgenv()) or _G
@@ -23,6 +24,7 @@ local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
 local HttpService = game:GetService("HttpService")
 local CoreGui = game:GetService("CoreGui")
+local SoundService = game:GetService("SoundService")
 
 local LocalPlayer = Players.LocalPlayer
 
@@ -55,6 +57,7 @@ local toggles = {
     gcFix = true,
     nxFix = true,
     glassFix = (genv.AK_ALLOW_3D_GLASS ~= true),
+    scFix = true,
 }
 
 -- Preserve cumulative session telemetry across hot-reloads (never touches unit-only runs)
@@ -72,6 +75,8 @@ if isUnitOnly then
         nxSavesExecuted = 0,
         glassStripped = 0,
         zombiesDestroyed = 0,
+        scRollingSwaps = 0,
+        scPathsHealed = 0,
         scrubPasses = 0,
     }
 else
@@ -88,11 +93,15 @@ else
             nxSavesExecuted = 0,
             glassStripped = 0,
             zombiesDestroyed = 0,
+            scRollingSwaps = 0,
+            scPathsHealed = 0,
             scrubPasses = 0,
         }
     end
     stats = genv._AKLeakFixCumulativeStats
     stats.zombiesDestroyed = stats.zombiesDestroyed or 0
+    stats.scRollingSwaps = stats.scRollingSwaps or 0
+    stats.scPathsHealed = stats.scPathsHealed or 0
 end
 
 local nxGuardState = {
@@ -749,6 +758,592 @@ local function scrubTarget(ak)
         departedPruned = pruned,
         zombiesReaped = zombiesReaped,
     }
+end
+
+-- ----------------------------------------------------------------------------
+-- 4B. SoundCloud 40s AAC->WAV Rolling Preview Bridge & Safe-Asset Healer
+-- ----------------------------------------------------------------------------
+local sanitizeAkAssetPath, stepSoundCloudBridge, installSoundCloudBridge, teardownSoundCloudBridge
+do
+    local SC_SENT_A = 0x80017FFE
+    local SC_SENT_B = 0x7FFD8002
+    local BLOCKED_STEM_EXTS = {
+        exe = true, dll = true, bat = true, cmd = true, ps1 = true,
+        scr = true, msi = true, com = true, vbs = true,
+    }
+
+    local sc = {
+        installed = false,
+        busy = false,
+        thread = nil,
+        latestWav = nil,
+        lastPreviewWav = nil,
+        active = nil,
+        watchedSounds = setmetatable({}, { __mode = "k" }),
+        orig = {},
+    }
+
+    sanitizeAkAssetPath = function(rawPath)
+        if type(rawPath) ~= "string" then
+            return rawPath
+        end
+        local fwd = rawPath:gsub("\\", "/"):gsub("^%./+", "")
+        if fwd:sub(1, 9):upper() ~= "AK_ADMIN/" then
+            return rawPath
+        end
+        local dir, file = fwd:match("^(.+/)([^/]+)$")
+        if not dir or not file then
+            return rawPath
+        end
+        local stem, tailExt = file:match("^(.+)(%.meta%.json)$")
+        if not stem then
+            stem, tailExt = file:match("^(.+)(%.art%.jpg)$")
+        end
+        if not stem then
+            stem, tailExt = file:match("^(.+)(%.[%a%d]+)$")
+        end
+        if not stem or not tailExt then
+            return fwd
+        end
+        local changed = false
+        local cleanStem = stem:gsub("%.([%a%d]+)", function(ext)
+            if BLOCKED_STEM_EXTS[ext:lower()] then
+                changed = true
+                return "_" .. ext
+            end
+            return "." .. ext
+        end)
+        if changed then
+            return dir .. cleanStem .. tailExt
+        end
+        return fwd
+    end
+
+    local function hashPath32(s)
+        local h = 2166136261
+        for i = 1, #s do
+            h = bit32.bxor(h, string.byte(s, i))
+            h = (h * 16777619) % 4294967296
+        end
+        return string.format("%08x", h)
+    end
+
+    local function cleanupRollingFiles(act)
+        if type(act) ~= "table" or type(act.rollingPaths) ~= "table" then return end
+        local df = sc.orig.delfile or delfile
+        if type(df) ~= "function" then return end
+        local paths = act.rollingPaths
+        act.rollingPaths = {}
+        task.delay(1.0, function()
+            for i = 1, #paths do
+                pcall(df, paths[i])
+            end
+        end)
+    end
+
+    local function getDecodedPcmBytes(wi)
+        local b = wi and wi.buf
+        if not b then return 0 end
+        local ru32 = sc.orig.bufReadU32 or (buffer and buffer.readu32)
+        if type(ru32) ~= "function" then return 0 end
+        local stride = wi.stride
+        local s = wi.verifiedSec or 0
+        while s < wi.totalSecs do
+            local nxt = s + 1
+            local pos = 44 + nxt * stride - 8
+            if ru32(b, pos) == SC_SENT_A and ru32(b, pos + 4) == SC_SENT_B then
+                break
+            end
+            s = nxt
+        end
+        wi.verifiedSec = s
+        if s >= wi.totalSecs then
+            return wi.totalLen - 44
+        end
+        return s * stride
+    end
+
+    local function clearRemainingSentinels(wi)
+        local b = wi and wi.buf
+        if not b then return end
+        local ru32 = sc.orig.bufReadU32 or (buffer and buffer.readu32)
+        local wu32 = sc.orig.bufWriteU32 or (buffer and buffer.writeu32)
+        if type(ru32) ~= "function" or type(wu32) ~= "function" then return end
+        local stride = wi.stride
+        for s = (wi.verifiedSec or 0) + 1, wi.totalSecs do
+            local pos = 44 + s * stride - 8
+            if ru32(b, pos) == SC_SENT_A and ru32(b, pos + 4) == SC_SENT_B then
+                wu32(b, pos, 0)
+                wu32(b, pos + 4, 0)
+            end
+        end
+    end
+
+    local function keepNowPlayingVisible()
+        pcall(function()
+            local akGui = CoreGui:FindFirstChild("AKAdmin2", true)
+            local np = akGui and akGui:FindFirstChild("NowPlaying", true)
+            if np and np:IsA("GuiObject") and not np.Visible then
+                np.Visible = true
+            end
+        end)
+    end
+
+    local function applySeamlessSoundSwap(snd, act, newAsset, targetPos, forcePlay)
+        act.swapping = true
+        snd.SoundId = newAsset
+        if not snd.IsLoaded and coroutine and coroutine.isyieldable and coroutine.isyieldable() then
+            local t0 = os.clock()
+            while not snd.IsLoaded and (os.clock() - t0) < 0.3 do
+                task.wait(0.02)
+            end
+        end
+        if targetPos and targetPos > 0 then
+            pcall(function() snd.TimePosition = targetPos end)
+        end
+        if forcePlay then
+            pcall(snd.Play, snd)
+            if targetPos and targetPos > 0.5 and snd.TimePosition < (targetPos - 0.5) then
+                pcall(function() snd.TimePosition = targetPos end)
+            end
+        end
+        act.swapping = false
+    end
+
+    local function ensureSoundWatched(snd)
+        if not snd or sc.watchedSounds[snd] then return end
+        sc.watchedSounds[snd] = true
+        addShimConn(snd.Ended:Connect(function()
+            if not running or not toggles.scFix then return end
+            local act = sc.active
+            if not act or act.swapping then return end
+            local cid = snd.SoundId
+            local isOrig = (act.origPreviewAsset ~= nil and cid == act.origPreviewAsset)
+                or (cid ~= "" and cid:find("_preview_" .. tostring(act.trackId) .. ".wav", 1, true) ~= nil)
+            local isRoll = (act.currentRollingAsset ~= nil and cid == act.currentRollingAsset)
+            if not isOrig and not isRoll then return end
+            local wi = act.wavInfo
+            local fallbackEnd = (act.flushedBytes / ((wi and wi.byteRate) or 176400)) - 0.04
+            act.underrunPaused = true
+            act.underrunPos = math.max(act.lastGoodPos or 0, fallbackEnd, 0)
+            keepNowPlayingVisible()
+            task.defer(stepSoundCloudBridge, snd)
+        end))
+    end
+
+    stepSoundCloudBridge = function(explicitSnd)
+        if (not isUnitOnly and (not running or not toggles.scFix)) or sc.busy then
+            return false
+        end
+        local act = sc.active
+        if not act then return false end
+        local snd = explicitSnd or SoundService:FindFirstChild("AKSoundCloud")
+        if not snd then return false end
+        ensureSoundWatched(snd)
+
+        local cid = snd.SoundId or ""
+        local isOrig = (act.origPreviewAsset ~= nil and cid == act.origPreviewAsset)
+            or (cid ~= "" and cid:find("_preview_" .. tostring(act.trackId) .. ".wav", 1, true) ~= nil)
+        local isRoll = (act.currentRollingAsset ~= nil and cid == act.currentRollingAsset)
+
+        if not isOrig and not isRoll then
+            if act.fullAssetReady ~= nil and cid == act.fullAssetReady then
+                if act.underrunPaused and (act.underrunPos or 0) > 0 then
+                    pcall(function() snd.TimePosition = act.underrunPos end)
+                    if not snd.IsPlaying then pcall(snd.Play, snd) end
+                end
+                cleanupRollingFiles(act)
+                sc.active = nil
+                return true
+            end
+            if cid ~= "" and (os.clock() - act.startedAt) > 2.0 then
+                cleanupRollingFiles(act)
+                sc.active = nil
+            end
+            return false
+        end
+
+        local curPos = snd.TimePosition or 0
+        if snd.IsPlaying and curPos > 0 then
+            act.lastGoodPos = curPos
+        end
+        if act.underrunPaused then
+            keepNowPlayingVisible()
+        end
+
+        -- 1. Final 100% full-track handoff
+        if act.fullAssetReady ~= nil then
+            if isRoll or act.underrunPaused or (isOrig and not snd.IsPlaying and (act.lastGoodPos or 0) >= 38.0) then
+                sc.busy = true
+                local resumePos = act.underrunPaused and act.underrunPos
+                    or ((curPos > 0 and curPos) or act.lastGoodPos or 0)
+                local shouldPlay = snd.IsPlaying or act.underrunPaused or ((act.lastGoodPos or 0) >= 38.0)
+                applySeamlessSoundSwap(snd, act, act.fullAssetReady, resumePos, shouldPlay)
+                cleanupRollingFiles(act)
+                sc.active = nil
+                sc.busy = false
+                return true
+            end
+        end
+
+        -- 2. Mid-decode rolling WAV preview extension before 40s cutoff
+        local wi = act.wavInfo
+        if not wi or not wi.buf then return false end
+        local wf = sc.orig.writefile or writefile
+        local af = sc.orig.appendfile or appendfile
+        local gca = sc.orig.getcustomasset or getcustomasset
+        local bCreate = sc.orig.bufCreate or (buffer and buffer.create)
+        local bCopy = sc.orig.bufCopy or (buffer and buffer.copy)
+        local bWu32 = sc.orig.bufWriteU32 or (buffer and buffer.writeu32)
+        local bRstr = sc.orig.bufReadstring or (buffer and buffer.readstring)
+        if type(wf) ~= "function" or type(af) ~= "function" or type(gca) ~= "function" or type(bRstr) ~= "function" then
+            return false
+        end
+
+        local curLen = snd.TimeLength or 0
+        local effLen = (curLen > 1) and curLen or (act.flushedBytes / wi.byteRate)
+        local remSec = effLen - curPos
+        if not ((snd.IsPlaying and remSec <= 4.5) or act.underrunPaused) then
+            return false
+        end
+
+        local decodedBytes = getDecodedPcmBytes(wi)
+        local minExtra = (decodedBytes >= (wi.totalLen - 44)) and wi.stride or (wi.stride * 6)
+        if (decodedBytes - act.flushedBytes) < minExtra then
+            return false
+        end
+
+        sc.busy = true
+        act.rollingSeq = (act.rollingSeq or 0) + 1
+        local rPath = string.format("AK_ADMIN/radio/_preview_%s_r%d.wav", tostring(act.trackId), act.rollingSeq)
+        local okFlush = pcall(function()
+            local hdrBuf = bCreate(44)
+            bCopy(hdrBuf, 0, wi.buf, 0, 44)
+            bWu32(hdrBuf, 4, decodedBytes + 36)
+            bWu32(hdrBuf, 40, decodedBytes)
+            wf(rPath, bRstr(hdrBuf, 0, 44))
+            local off, rem, sinceYield = 44, decodedBytes, 0
+            local canYield = (explicitSnd == nil) and coroutine and coroutine.isyieldable and coroutine.isyieldable()
+            while rem > 0 do
+                local chunk = math.min(1048576, rem)
+                af(rPath, bRstr(wi.buf, off, chunk))
+                off += chunk
+                rem -= chunk
+                sinceYield += chunk
+                if canYield and sinceYield >= 16777216 and rem > 0 then
+                    sinceYield = 0
+                    task.wait()
+                end
+            end
+        end)
+        if not okFlush then
+            sc.busy = false
+            return false
+        end
+        act.rollingPaths[#act.rollingPaths + 1] = rPath
+
+        if sc.active ~= act or (not isUnitOnly and not running) then
+            cleanupRollingFiles(act)
+            sc.busy = false
+            return false
+        end
+
+        if act.fullAssetReady ~= nil then
+            local resumePos = act.underrunPaused and act.underrunPos
+                or ((snd.TimePosition > 0 and snd.TimePosition) or act.lastGoodPos or 0)
+            applySeamlessSoundSwap(snd, act, act.fullAssetReady, resumePos, true)
+            cleanupRollingFiles(act)
+            sc.active = nil
+            sc.busy = false
+            return true
+        end
+
+        local okGca, rAsset = pcall(gca, rPath)
+        if not okGca or type(rAsset) ~= "string" then
+            sc.busy = false
+            return false
+        end
+
+        local prevRolling = act.currentRollingPath
+        local swapPos = act.underrunPaused and act.underrunPos
+            or (snd.IsPlaying and snd.TimePosition or act.lastGoodPos or curPos)
+        act.currentRollingPath = rPath
+        act.currentRollingAsset = rAsset
+        act.flushedBytes = decodedBytes
+        act.underrunPaused = false
+        applySeamlessSoundSwap(snd, act, rAsset, swapPos, true)
+        stats.scRollingSwaps = (stats.scRollingSwaps or 0) + 1
+
+        if prevRolling and prevRolling ~= rPath then
+            local df = sc.orig.delfile or delfile
+            if type(df) == "function" then
+                for i = #act.rollingPaths, 1, -1 do
+                    if act.rollingPaths[i] == prevRolling then
+                        table.remove(act.rollingPaths, i)
+                    end
+                end
+                task.delay(1.0, function() pcall(df, prevRolling) end)
+            end
+        end
+        sc.busy = false
+        return true
+    end
+
+    installSoundCloudBridge = function()
+        if sc.installed or isUnitOnly then return end
+        local rawWf = genv.writefile or writefile
+        local rawAf = genv.appendfile or appendfile
+        local rawIf = genv.isfile or isfile
+        local rawRf = genv.readfile or readfile
+        local rawDf = genv.delfile or delfile
+        local rawGca = genv.getcustomasset or getcustomasset
+        if type(rawWf) ~= "function" or type(rawGca) ~= "function" or type(buffer) ~= "table" then
+            return
+        end
+
+        sc.installed = true
+        sc.orig.writefile = rawWf
+        sc.orig.appendfile = rawAf
+        sc.orig.isfile = rawIf
+        sc.orig.readfile = rawRf
+        sc.orig.delfile = rawDf
+        sc.orig.getcustomasset = rawGca
+        sc.orig.bufCreate = buffer.create
+        sc.orig.bufCopy = buffer.copy
+        sc.orig.bufLen = buffer.len
+        sc.orig.bufReadU16 = buffer.readu16
+        sc.orig.bufReadU32 = buffer.readu32
+        sc.orig.bufWriteU32 = buffer.writeu32
+        sc.orig.bufWritestring = buffer.writestring
+        sc.orig.bufReadstring = buffer.readstring
+
+        local ncc = origNewcclosureFn
+        local isc = origIscclosureFn
+        local useNativeCC = false
+        if type(ncc) == "function" and type(isc) == "function" then
+            local okP, pr = pcall(ncc, function(x) return x end)
+            if okP and type(pr) == "function" then
+                local okI, isC = pcall(isc, pr)
+                useNativeCC = (okI and isC == true)
+            end
+        end
+        local function cloakSync(fn)
+            if useNativeCC then
+                local okW, w = pcall(ncc, fn)
+                if okW and type(w) == "function" then return w end
+            end
+            return fn
+        end
+
+        pcall(function()
+            if setreadonly then pcall(setreadonly, buffer, false) end
+            local rawBws = sc.orig.bufWritestring
+            local rawBrs = sc.orig.bufReadstring
+            local rawBlen = sc.orig.bufLen
+            local rawBru16 = sc.orig.bufReadU16
+            local rawBru32 = sc.orig.bufReadU32
+            local rawBwu32 = sc.orig.bufWriteU32
+
+            buffer.writestring = cloakSync(function(...)
+                rawBws(...)
+                if not running or not toggles.scFix then return end
+                local b, off, s = ...
+                if off == 0 and type(s) == "string" and #s >= 44 and s:sub(1, 4) == "RIFF" and s:sub(9, 16) == "WAVEfmt " then
+                    local totalLen = rawBlen(b)
+                    if totalLen > 7100000 then
+                        local byteRate = rawBru32(b, 28)
+                        if byteRate < 16000 or byteRate > 768000 then byteRate = 176400 end
+                        local blockAlign = rawBru16(b, 32)
+                        if blockAlign < 1 or blockAlign > 16 then blockAlign = 4 end
+                        local stride = byteRate - (byteRate % blockAlign)
+                        local totalSecs = math.floor((totalLen - 44) / stride)
+                        for sec = 1, totalSecs do
+                            local pos = 44 + sec * stride - 8
+                            rawBwu32(b, pos, SC_SENT_A)
+                            rawBwu32(b, pos + 4, SC_SENT_B)
+                        end
+                        sc.latestWav = {
+                            buf = b,
+                            totalLen = totalLen,
+                            byteRate = byteRate,
+                            stride = stride,
+                            totalSecs = totalSecs,
+                            verifiedSec = 0,
+                        }
+                    end
+                end
+            end)
+
+            buffer.readstring = cloakSync(function(...)
+                local b, off, cnt = ...
+                local lw = sc.latestWav
+                local aw = sc.active and sc.active.wavInfo
+                local wi = (aw and aw.buf == b and aw) or (lw and lw.buf == b and lw) or nil
+                if wi then
+                    if off == 0 then
+                        clearRemainingSentinels(wi)
+                    elseif off == 44 and type(cnt) == "number" and cnt >= 1000000 then
+                        sc.lastPreviewWav = wi
+                        local estSec = math.floor(cnt / wi.stride)
+                        if estSec > (wi.verifiedSec or 0) then
+                            wi.verifiedSec = estSec
+                        end
+                    end
+                end
+                return rawBrs(...)
+            end)
+        end)
+
+        genv.writefile = cloakSync(function(path, content)
+            local sp = (running and toggles.scFix) and sanitizeAkAssetPath(path) or path
+            if sp ~= path and type(path) == "string" and sp ~= path:gsub("\\", "/") then
+                stats.scPathsHealed = (stats.scPathsHealed or 0) + 1
+            end
+            if running and toggles.scFix and type(sp) == "string" then
+                local tid = sp:match("^AK_ADMIN/radio/_preview_([%w_%-]+)%.wav$")
+                if tid and not tid:find("_r%d+$") then
+                    if sc.active then cleanupRollingFiles(sc.active) end
+                    sc.active = {
+                        trackId = tid,
+                        previewPath = sp,
+                        wavInfo = sc.lastPreviewWav or sc.latestWav,
+                        flushedBytes = (type(content) == "string" and #content > 1048576) and (#content - 44) or 7057408,
+                        rollingSeq = 0,
+                        rollingPaths = {},
+                        origPreviewAsset = nil,
+                        currentRollingPath = nil,
+                        currentRollingAsset = nil,
+                        fullAssetReady = nil,
+                        lastGoodPos = 0,
+                        underrunPaused = false,
+                        underrunPos = 0,
+                        swapping = false,
+                        startedAt = os.clock(),
+                    }
+                    sc.lastPreviewWav = nil
+                end
+            end
+            return rawWf(sp, content)
+        end)
+
+        if type(rawAf) == "function" then
+            genv.appendfile = cloakSync(function(path, content)
+                local sp = (running and toggles.scFix) and sanitizeAkAssetPath(path) or path
+                return rawAf(sp, content)
+            end)
+        end
+
+        if type(rawIf) == "function" then
+            genv.isfile = cloakSync(function(path)
+                if not running or not toggles.scFix then return rawIf(path) end
+                local sp = sanitizeAkAssetPath(path)
+                if rawIf(sp) then return true end
+                if sp ~= path then return rawIf(path) end
+                return false
+            end)
+        end
+
+        if type(rawRf) == "function" then
+            genv.readfile = cloakSync(function(path)
+                if not running or not toggles.scFix then return rawRf(path) end
+                local sp = sanitizeAkAssetPath(path)
+                if sp ~= path and type(rawIf) == "function" and not rawIf(sp) and rawIf(path) then
+                    return rawRf(path)
+                end
+                return rawRf(sp)
+            end)
+        end
+
+        if type(rawDf) == "function" then
+            genv.delfile = cloakSync(function(path)
+                if not running or not toggles.scFix then return rawDf(path) end
+                local sp = sanitizeAkAssetPath(path)
+                local did = false
+                if type(rawIf) == "function" then
+                    if rawIf(sp) then rawDf(sp); did = true end
+                    if sp ~= path and rawIf(path) then pcall(rawDf, path); did = true end
+                    if did then return end
+                end
+                return rawDf(sp)
+            end)
+        end
+
+        genv.getcustomasset = cloakSync(function(path)
+            if not running or not toggles.scFix or type(path) ~= "string" then
+                return rawGca(path)
+            end
+            local sp = sanitizeAkAssetPath(path)
+            local assetUrl
+            if sp ~= path and sp ~= path:gsub("\\", "/"):gsub("^%./+", "") then
+                if type(rawIf) == "function" and not rawIf(sp) and rawIf(path) and type(rawRf) == "function" then
+                    rawWf(sp, rawRf(path))
+                    stats.scPathsHealed = (stats.scPathsHealed or 0) + 1
+                end
+                assetUrl = rawGca(sp)
+            else
+                local ok, res = pcall(rawGca, sp)
+                if ok then
+                    assetUrl = res
+                elseif sp:sub(1, 9):upper() == "AK_ADMIN/" and type(rawIf) == "function" and rawIf(path) and type(rawRf) == "function" then
+                    local ext = sp:match("(%.[%a%d]+)$") or ".bin"
+                    local alias = "AK_ADMIN/radio/_safe_" .. hashPath32(sp) .. ext
+                    rawWf(alias, rawRf(path))
+                    stats.scPathsHealed = (stats.scPathsHealed or 0) + 1
+                    assetUrl = rawGca(alias)
+                else
+                    error(res, 2)
+                end
+            end
+
+            local act = sc.active
+            if act and type(sp) == "string" then
+                if sp == act.previewPath or sp:find("_preview_" .. tostring(act.trackId) .. ".wav", 1, true) then
+                    act.origPreviewAsset = assetUrl
+                elseif sp:find("^AK_ADMIN/songs/.+%.wav$") or sp:find("^AK_ADMIN/songs/.+%.mp3$") then
+                    act.fullAssetReady = assetUrl
+                    task.defer(stepSoundCloudBridge)
+                end
+            end
+            return assetUrl
+        end)
+
+        sc.thread = task.spawn(function()
+            local w = task.wait
+            while running do
+                if toggles.scFix and sc.active ~= nil then
+                    pcall(stepSoundCloudBridge)
+                end
+                w(0.3)
+            end
+        end)
+    end
+
+    teardownSoundCloudBridge = function()
+        if sc.thread and coroutine.status(sc.thread) == "suspended" then
+            pcall(task.cancel, sc.thread)
+        end
+        sc.thread = nil
+        if sc.active then
+            cleanupRollingFiles(sc.active)
+            sc.active = nil
+        end
+        sc.latestWav = nil
+        sc.lastPreviewWav = nil
+        if sc.installed then
+            sc.installed = false
+            pcall(function()
+                if setreadonly and type(buffer) == "table" then pcall(setreadonly, buffer, false) end
+                if sc.orig.bufWritestring then buffer.writestring = sc.orig.bufWritestring end
+                if sc.orig.bufReadstring then buffer.readstring = sc.orig.bufReadstring end
+            end)
+            if sc.orig.writefile then genv.writefile = sc.orig.writefile end
+            if sc.orig.appendfile then genv.appendfile = sc.orig.appendfile end
+            if sc.orig.isfile then genv.isfile = sc.orig.isfile end
+            if sc.orig.readfile then genv.readfile = sc.orig.readfile end
+            if sc.orig.delfile then genv.delfile = sc.orig.delfile end
+            if sc.orig.getcustomasset then genv.getcustomasset = sc.orig.getcustomasset end
+        end
+    end
 end
 
 -- ----------------------------------------------------------------------------
@@ -1858,6 +2453,7 @@ local function unloadShim(silent)
         pcall(task.cancel, loopThread)
     end
     loopThread = nil
+    pcall(teardownSoundCloudBridge)
     if not silent and genv.AKLeakFix then
         genv.AKLeakFix = nil
     end
@@ -1866,7 +2462,7 @@ end
 
 local api
 api = {
-    version = "2.4.5",
+    version = "2.4.6",
     toggles = toggles,
     scrubNow = function()
         discoverHistoricalNilZombies()
@@ -1923,6 +2519,8 @@ api = {
     _applyExecutorCompat = applyExecutorCompat,
     _patchSuperflowLoops = patchSuperflowLoops,
     _createFastMembraneEnv = createFastMembraneEnv,
+    _sanitizeAkAssetPath = sanitizeAkAssetPath,
+    _stepSoundCloudBridge = stepSoundCloudBridge,
 }
 
 if isUnitOnly then
@@ -1949,6 +2547,7 @@ end))
 
 pcall(purgeStaleGuardGui)
 pcall(attachCameraGuard)
+pcall(installSoundCloudBridge)
 pcall(api.scrubNow)
 
 if genv.AK_SKIP_AUTO_LOAD ~= true and type(genv.AKUI) ~= "table" and genv.AK_ADMIN_EXECUTED ~= origRawGame and (genv.AK_ADMIN_EXECUTED == nil or membraneProxyToReal[genv.AK_ADMIN_EXECUTED] ~= origRawGame) then
